@@ -1,9 +1,11 @@
 package backup
 
 import (
+	archivezip "archive/zip"
 	"dst-admin-go/internal/database"
 	"dst-admin-go/internal/model"
 	"dst-admin-go/internal/pkg/context"
+	"dst-admin-go/internal/pkg/response"
 	"dst-admin-go/internal/pkg/utils/dstUtils"
 	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/pkg/utils/shellUtils"
@@ -13,6 +15,8 @@ import (
 	"dst-admin-go/internal/service/game"
 	"io/ioutil"
 	"log"
+	"mime"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,8 +75,7 @@ func (b *BackupService) GetBackupList(clusterName string) []BackupInfo {
 		if file.IsDir() {
 			continue
 		}
-		suffix := filepath.Ext(file.Name())
-		if suffix == ".zip" || suffix == ".tar" {
+		if isZipBackupName(file.Name()) {
 			backup := BackupInfo{
 				FileName:   file.Name(),
 				FileSize:   file.Size(),
@@ -196,53 +199,131 @@ func (b *BackupService) CreateBackup(clusterName, backupName string) {
 
 func (b *BackupService) DownloadBackup(c *gin.Context) {
 	fileName := c.Query("fileName")
-
-	clusterName := c.GetHeader("level")
-	config, err := b.dstConfig.GetDstConfig(clusterName)
-	if err != nil {
-		log.Println("failed to get dst config:", err)
+	if !isZipBackupName(fileName) {
+		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
+			Code: http.StatusBadRequest,
+			Msg:  "只允许下载 .zip 格式的存档或备份文件",
+		})
 		return
 	}
-
-	filePath := filepath.Join(config.Backup, fileName)
-	//打开文件
-	_, err = os.Open(filePath)
-	//非空处理
-	if err != nil {
-		log.Panicln("download filePath error", err)
-	}
-	c.Header("Content-Type", "application/octet-stream")
-	c.Header("Content-Disposition", "attachment; filename="+fileName)
-	c.Header("Content-Transfer-Encoding", "binary")
-	// c.Header("Content-Length", strconv.FormatInt(f.Size(), 10))
-	c.File(filePath)
-}
-
-func (b *BackupService) UploadBackup(c *gin.Context) {
-	// 单文件
-	file, _ := c.FormFile("file")
-	log.Println(file.Filename)
 
 	clusterName := context.GetClusterName(c)
 	config, err := b.dstConfig.GetDstConfig(clusterName)
 	if err != nil {
-		log.Println("failed to get dst config:", err)
+		c.AbortWithStatusJSON(http.StatusInternalServerError, response.Response{
+			Code: http.StatusInternalServerError,
+			Msg:  "无法读取备份目录配置",
+		})
 		return
+	}
+
+	filePath := filepath.Join(config.Backup, fileName)
+	file, err := os.Open(filePath)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if os.IsNotExist(err) {
+			status = http.StatusNotFound
+		}
+		c.AbortWithStatusJSON(status, response.Response{Code: status, Msg: "无法打开备份文件"})
+		return
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, response.Response{
+			Code: http.StatusInternalServerError,
+			Msg:  "无法读取备份文件信息",
+		})
+		return
+	}
+	if !info.Mode().IsRegular() {
+		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
+			Code: http.StatusBadRequest,
+			Msg:  "只允许下载 ZIP 文件",
+		})
+		return
+	}
+	if _, err := archivezip.NewReader(file, info.Size()); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
+			Code: http.StatusBadRequest,
+			Msg:  "备份文件不是有效的 ZIP 压缩包",
+		})
+		return
+	}
+	c.Header("Content-Type", "application/zip")
+	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": fileName}))
+	c.Header("Content-Transfer-Encoding", "binary")
+	http.ServeContent(c.Writer, c.Request, fileName, info.ModTime(), file)
+}
+
+func isZipBackupName(fileName string) bool {
+	return !strings.ContainsAny(fileName, "/\\:") && strings.EqualFold(filepath.Ext(fileName), ".zip")
+}
+
+func (b *BackupService) UploadBackup(c *gin.Context) bool {
+	// 单文件
+	file, err := c.FormFile("file")
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
+			Code: http.StatusBadRequest,
+			Msg:  "请通过 file 字段上传 ZIP 存档或备份文件",
+		})
+		return false
+	}
+	if !isZipBackupName(file.Filename) {
+		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
+			Code: http.StatusBadRequest,
+			Msg:  "只允许上传 .zip 格式的存档或备份文件",
+		})
+		return false
+	}
+	upload, err := file.Open()
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, response.Response{
+			Code: http.StatusInternalServerError,
+			Msg:  "无法读取上传文件",
+		})
+		return false
+	}
+	defer upload.Close()
+	if _, err := archivezip.NewReader(upload, file.Size); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
+			Code: http.StatusBadRequest,
+			Msg:  "上传文件不是有效的 ZIP 压缩包",
+		})
+		return false
+	}
+
+	clusterName := context.GetClusterName(c)
+	config, err := b.dstConfig.GetDstConfig(clusterName)
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, response.Response{
+			Code: http.StatusInternalServerError,
+			Msg:  "无法读取备份目录配置",
+		})
+		return false
 	}
 	dst := filepath.Join(config.Backup, file.Filename)
 
 	if fileUtils.Exists(dst) {
-		log.Panicln("backup is existed")
+		c.AbortWithStatusJSON(http.StatusConflict, response.Response{
+			Code: http.StatusConflict,
+			Msg:  "同名备份已存在",
+		})
+		return false
 	}
 
 	// 上传文件至指定的完整文件路径
-	err = c.SaveUploadedFile(file, dst)
-	if err != nil {
-		return
+	if err := c.SaveUploadedFile(file, dst); err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, response.Response{
+			Code: http.StatusInternalServerError,
+			Msg:  "保存备份文件失败",
+		})
+		return false
 	}
 
-	// c.String(http.StatusOK, fmt.Sprintf("'%s' uploaded!", file.Filename))
-
+	return true
 }
 
 func (b *BackupService) ScheduleBackupSnapshots() {

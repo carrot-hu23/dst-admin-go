@@ -49,6 +49,9 @@ func (d *DstMapHandler) RegisterRoute(router *gin.RouterGroup) {
 func (d *DstMapHandler) GenDstMap(ctx *gin.Context) {
 
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 	if levelName == "" {
 		ctx.JSON(http.StatusBadRequest, response.Response{
 			Code: 400,
@@ -96,6 +99,9 @@ func (d *DstMapHandler) GenDstMap(ctx *gin.Context) {
 func (d *DstMapHandler) GetDstMapImage(ctx *gin.Context) {
 
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 	if levelName == "" {
 		ctx.JSON(http.StatusBadRequest, response.Response{
 			Code: 400,
@@ -126,6 +132,9 @@ func (d *DstMapHandler) GetDstMapImage(ctx *gin.Context) {
 func (d *DstMapHandler) HasWalrusHutPlains(ctx *gin.Context) {
 
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 	if levelName == "" {
 		ctx.JSON(http.StatusBadRequest, response.Response{
 			Code: 400,
@@ -169,6 +178,9 @@ func (d *DstMapHandler) GetSessionFile(ctx *gin.Context) {
 	clusterPath := d.archiveResolver.ClusterPath(clusterName)
 
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 	if levelName == "" {
 		ctx.JSON(http.StatusBadRequest, response.Response{
 			Code: 400,
@@ -207,6 +219,9 @@ func (d *DstMapHandler) GetPlayerSessionFile(ctx *gin.Context) {
 	clusterPath := d.archiveResolver.ClusterPath(clusterName)
 
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 	kuId := ctx.Query("kuId")
 	if levelName == "" || kuId == "" {
 		ctx.JSON(http.StatusBadRequest, response.Response{

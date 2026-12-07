@@ -47,6 +47,9 @@ func (h *LevelLogHandler) RegisterRoute(router *gin.RouterGroup) {
 func (h *LevelLogHandler) Stream(c *gin.Context) {
 	clusterName := clusterContext.GetClusterName(c)
 	levelName := c.Query("levelName")
+	if !validateLevelName(c, levelName) {
+		return
+	}
 	if clusterName == "" || levelName == "" {
 		c.JSON(400, gin.H{"error": "cluster and level required"})
 		return
@@ -124,6 +127,9 @@ func (h *LevelLogHandler) Stream(c *gin.Context) {
 func (h *LevelLogHandler) GetServerLog(ctx *gin.Context) {
 	clusterName := clusterContext.GetClusterName(ctx)
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 	lines := ctx.DefaultQuery("lines", "100")
 	if clusterName == "" || levelName == "" {
 		ctx.JSON(400, gin.H{"error": "cluster and level required"})
@@ -161,8 +167,18 @@ func (h *LevelLogHandler) GetServerLog(ctx *gin.Context) {
 // @Success 200 {file} file "服务器日志文件"
 // @Router /api/game/level/server/download [get]
 func (h *LevelLogHandler) DownloadServerLog(ctx *gin.Context) {
+	if fileName, supplied := ctx.GetQuery("fileName"); supplied && fileName != "server_log.txt" {
+		ctx.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
+			Code: http.StatusBadRequest,
+			Msg:  "fileName 必须为 server_log.txt",
+		})
+		return
+	}
 	clusterName := clusterContext.GetClusterName(ctx)
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 	if clusterName == "" || levelName == "" {
 		ctx.JSON(400, gin.H{"error": "cluster and level required"})
 		return

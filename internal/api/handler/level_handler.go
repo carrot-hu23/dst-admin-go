@@ -71,6 +71,9 @@ func (h *LevelHandler) UpdateLevel(ctx *gin.Context) {
 		return
 	}
 
+	if !validateLevelName(ctx, world.LevelName) || !validateUUID(ctx, world.Uuid) {
+		return
+	}
 	err := h.levelService.UpdateLevel(clusterName, &world)
 	if err != nil {
 		ctx.JSON(http.StatusOK, response.Response{
@@ -110,6 +113,9 @@ func (h *LevelHandler) CreateLevel(ctx *gin.Context) {
 		return
 	}
 
+	if !validateLevelName(ctx, world.LevelName) || !validateUUID(ctx, world.Uuid) {
+		return
+	}
 	err := h.levelService.CreateLevel(clusterName, &world)
 	if err != nil {
 		ctx.JSON(http.StatusOK, response.Response{
@@ -139,6 +145,9 @@ func (h *LevelHandler) CreateLevel(ctx *gin.Context) {
 func (h *LevelHandler) DeleteLevel(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 
 	err := h.levelService.DeleteLevel(clusterName, levelName)
 	if err != nil {
@@ -180,6 +189,11 @@ func (h *LevelHandler) UpdateLevels(ctx *gin.Context) {
 		return
 	}
 
+	for _, world := range payload.Levels {
+		if !validateLevelName(ctx, world.LevelName) || !validateUUID(ctx, world.Uuid) {
+			return
+		}
+	}
 	err := h.levelService.UpdateLevels(clusterName, payload.Levels)
 	if err != nil {
 		ctx.JSON(http.StatusOK, response.Response{

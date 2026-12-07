@@ -89,6 +89,10 @@ func (h *ScheduleHandler) AddJobTask(ctx *gin.Context) {
 		return
 	}
 
+	if !validateLevelName(ctx, jobTask.LevelName) || !validateUUID(ctx, jobTask.Uuid) {
+		return
+	}
+
 	// 填充 clusterName
 	if jobTask.ClusterName == "" {
 		jobTask.ClusterName = clusterName

@@ -370,6 +370,9 @@ func (h *ModHandler) AddModInfoFile(ctx *gin.Context) {
 func (h *ModHandler) GetUgcModAcf(ctx *gin.Context) {
 
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 	clusterName := context.GetClusterName(ctx)
 
 	workshopItemDetails, err := h.modService.GetUgcModInfo(clusterName, levelName)
@@ -394,6 +397,9 @@ func (h *ModHandler) GetUgcModAcf(ctx *gin.Context) {
 func (h *ModHandler) DeleteUgcModFile(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 	workshopId := ctx.Query("workshopId")
 
 	err := h.modService.DeleteUgcModFile(clusterName, levelName, workshopId)

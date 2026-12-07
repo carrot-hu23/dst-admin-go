@@ -75,6 +75,9 @@ func (p *GameHandler) Stop(ctx *gin.Context) {
 
 	clusterName := context.GetClusterName(ctx)
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 	if levelName == "" {
 		ctx.JSON(400, response.Response{Code: 400, Msg: "levelName query parameter is required"})
 		return
@@ -103,6 +106,9 @@ func (p *GameHandler) Stop(ctx *gin.Context) {
 func (p *GameHandler) Start(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
 	levelName := ctx.Query("levelName")
+	if !validateLevelName(ctx, levelName) {
+		return
+	}
 	if levelName == "" {
 		ctx.JSON(400, response.Response{Code: 400, Msg: "levelName query parameter is required"})
 		return
@@ -177,6 +183,9 @@ func (p *GameHandler) Command(ctx *gin.Context) {
 	}
 	if command.LevelName == "" {
 		ctx.JSON(400, response.Response{Code: 400, Msg: "levelName query parameter is required"})
+		return
+	}
+	if !validateLevelName(ctx, command.LevelName) {
 		return
 	}
 	if !isValidLevelName(command.LevelName) {
