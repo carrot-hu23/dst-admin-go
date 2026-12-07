@@ -36,7 +36,9 @@ func (h *UpdateHandler) Update(ctx *gin.Context) {
 
 	err := h.updateService.Update(clusterName)
 	if err != nil {
-		log.Panicln("更新游戏失败: ", err)
+		log.Println("更新游戏失败: ", err)
+		ctx.JSON(http.StatusOK, response.Response{Code: 500, Msg: err.Error()})
+		return
 	}
 
 	ctx.JSON(http.StatusOK, response.Response{

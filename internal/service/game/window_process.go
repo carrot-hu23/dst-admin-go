@@ -31,6 +31,9 @@ func (p *WindowProcess) Start(clusterName, levelName string) error {
 	if err != nil {
 		return err
 	}
+	if dstConfig.PerformancePatchEnabled(config.Bin) {
+		return fmt.Errorf("性能补丁仅支持 Linux x86-64")
+	}
 	go func() {
 		p.cli.StartLevel(clusterName, levelName, config.Bin, config.Steamcmd, config.Force_install_dir, config.Ugc_directory, config.Persistent_storage_root, config.Conf_dir)
 	}()

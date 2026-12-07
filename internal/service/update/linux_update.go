@@ -3,6 +3,8 @@ package update
 import (
 	"dst-admin-go/internal/pkg/utils/shellUtils"
 	"dst-admin-go/internal/service/dstConfig"
+	"dst-admin-go/internal/service/moddownload"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -10,11 +12,13 @@ import (
 
 type LinuxUpdate struct {
 	dstConfig dstConfig.Config
+	repair    *moddownload.Service
 }
 
-func NewLinuxUpdate(dstConfig dstConfig.Config) *LinuxUpdate {
+func NewLinuxUpdate(dstConfig dstConfig.Config, repair *moddownload.Service) *LinuxUpdate {
 	return &LinuxUpdate{
 		dstConfig: dstConfig,
+		repair:    repair,
 	}
 }
 
@@ -30,7 +34,7 @@ func (u LinuxUpdate) Update(clusterName string) error {
 	log.Println("正在更新游戏", "cluster: ", clusterName, "command: ", updateCommand)
 	_, err = shellUtils.Shell(updateCommand)
 	if err == nil {
-		return nil
+		return u.repairAfterUpdate(clusterName)
 	}
 
 	log.Println("更新游戏失败，清理 Steam 下载缓存后重试一次", "cluster: ", clusterName, "error: ", err)
@@ -38,6 +42,13 @@ func (u LinuxUpdate) Update(clusterName string) error {
 	_, retryErr := shellUtils.Shell(updateCommand)
 	if retryErr != nil {
 		return retryErr
+	}
+	return u.repairAfterUpdate(clusterName)
+}
+
+func (u LinuxUpdate) repairAfterUpdate(clusterName string) error {
+	if err := u.repair.Ensure(clusterName); err != nil {
+		return fmt.Errorf("游戏已更新，但模组下载自动修复失败: %w", err)
 	}
 	return nil
 }

@@ -4,7 +4,6 @@ import (
 	"dst-admin-go/internal/middleware"
 	"dst-admin-go/internal/pkg/context"
 	"dst-admin-go/internal/pkg/response"
-	"dst-admin-go/internal/pkg/utils/shellUtils"
 	"dst-admin-go/internal/pkg/utils/systemUtils"
 	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/game"
@@ -16,7 +15,6 @@ import (
 	"net/http"
 	"regexp"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -226,6 +224,7 @@ type LevelStatus struct {
 // @Success 200 {object} response.Response{data=[]LevelStatus}
 // @Router /api/game/8level/status [get]
 func (p *GameHandler) Status(ctx *gin.Context) {
+	ctx.Header("Cache-Control", "no-store")
 
 	clusterName := context.GetClusterName(ctx)
 	levelList := p.level.GetLevelList(clusterName)
@@ -280,29 +279,15 @@ func (p *GameHandler) Status(ctx *gin.Context) {
 			}
 		}
 
-		cmd := "ps -aux | grep -v grep | grep -v tail | grep -v SCREEN | grep " + clusterName + " |awk '{print $3, $4, $5, $6,$16}'"
-		info, err := shellUtils.Shell(cmd)
+		processes, err := game.LinuxWorldProcesses(clusterName)
 		if err != nil {
-			log.Println(cmd + " error: " + err.Error())
-		} else {
-			lines := strings.Split(info, "\n")
-			for lineIndex := range lines {
-				dstPsVo := game.DstPsAux{}
-				arr := strings.Split(lines[lineIndex], " ")
-				if len(arr) > 4 {
-					dstPsVo.CpuUage = strings.Replace(arr[0], "\n", "", -1)
-					dstPsVo.MemUage = strings.Replace(arr[1], "\n", "", -1)
-					dstPsVo.VSZ = strings.Replace(arr[2], "\n", "", -1)
-					dstPsVo.RSS = strings.Replace(arr[3], "\n", "", -1)
-					for i := range result {
-						levelName := result[i].Uuid
-						if strings.Contains(arr[4], levelName) {
-							result[i].Ps = dstPsVo
-							result[i].Status = true
-						}
-					}
-				}
-
+			ctx.JSON(http.StatusOK, response.Response{Code: 500, Msg: "读取世界进程失败: " + err.Error()})
+			return
+		}
+		for i := range result {
+			if ps, ok := processes[result[i].Uuid]; ok {
+				result[i].Ps = ps
+				result[i].Status = true
 			}
 		}
 		ctx.JSON(http.StatusOK, response.Response{

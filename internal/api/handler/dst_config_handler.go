@@ -7,6 +7,7 @@ import (
 	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/dstConfig"
 	"net/http"
+	"runtime"
 
 	"github.com/gin-gonic/gin"
 )
@@ -70,6 +71,10 @@ func (h *DstConfigHandler) SaveDstConfig(ctx *gin.Context) {
 	config := dstConfig.DstConfig{}
 	if err := ctx.ShouldBindJSON(&config); err != nil {
 		ctx.JSON(400, gin.H{"error": "Invalid request body"})
+		return
+	}
+	if dstConfig.PerformancePatchEnabled(config.Bin) && (runtime.GOOS != "linux" || runtime.GOARCH != "amd64") {
+		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: "性能补丁启动模式仅支持 Linux x86-64"})
 		return
 	}
 	err := h.dstConfig.SaveDstConfig(context.GetClusterName(ctx), config)

@@ -9,6 +9,7 @@ import (
 	"dst-admin-go/internal/service/backup"
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/dstMap"
+	"dst-admin-go/internal/service/flpatch"
 	"dst-admin-go/internal/service/game"
 	"dst-admin-go/internal/service/gameArchive"
 	"dst-admin-go/internal/service/gameConfig"
@@ -16,6 +17,7 @@ import (
 	"dst-admin-go/internal/service/levelConfig"
 	"dst-admin-go/internal/service/login"
 	"dst-admin-go/internal/service/mod"
+	"dst-admin-go/internal/service/moddownload"
 	"dst-admin-go/internal/service/player"
 	"dst-admin-go/internal/service/schedule"
 	"dst-admin-go/internal/service/update"
@@ -89,11 +91,13 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 
 	// service
 	dstConfigService := dstConfig.NewDstConfig(db)
-	updateService := update.NewUpdateService(dstConfigService)
+	modDownloadService := moddownload.NewService(dstConfigService, cfg.DataDir)
+	updateService := update.NewUpdateService(dstConfigService, modDownloadService)
 	resolverService, _ := archive.NewPathResolver(dstConfigService)
 	loginService := login.NewLoginService(cfg)
 	levelConfigUtils := levelConfig.NewLevelConfigUtils(resolverService)
-	gameProcess := game.NewGame(dstConfigService, levelConfigUtils)
+	patchService := flpatch.NewService(dstConfigService)
+	gameProcess := game.NewGame(dstConfigService, levelConfigUtils, patchService, modDownloadService)
 
 	gameConfigService := gameConfig.NewGameConfig(resolverService, levelConfigUtils)
 	backupService := backup.NewBackupService(resolverService, dstConfigService, gameProcess)
@@ -132,6 +136,7 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 
 	//  route
 	updateHandler.RegisterRoute(router)
+	handler.NewModDownloadHandler(modDownloadService).RegisterRoute(router)
 	gameHandler.RegisterRoute(router)
 	gameConfigHandler.RegisterRoute(router)
 	dstConfigHandler.RegisterRoute(router)
@@ -147,5 +152,6 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 	statisticsHandler.RegisterRoute(router)
 	modHandler.RegisterRoute(router)
 	scheduleHandler.RegisterRoute(router)
+	handler.NewFlPatchHandler(patchService).RegisterRoute(router)
 
 }
