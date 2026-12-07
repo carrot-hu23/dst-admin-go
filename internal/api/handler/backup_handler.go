@@ -148,7 +148,9 @@ func (h *BackupHandler) RestoreBackup(ctx *gin.Context) {
 // @Router /api/game/backup/upload [post]
 func (h *BackupHandler) UploadBackup(ctx *gin.Context) {
 
-	h.backupService.UploadBackup(ctx)
+	if !h.backupService.UploadBackup(ctx) {
+		return
+	}
 
 	ctx.JSON(http.StatusOK, response.Response{
 		Code: 200,
