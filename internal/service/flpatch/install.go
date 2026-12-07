@@ -10,8 +10,9 @@ import (
 	"strings"
 )
 
-// Install only accepts the library and public configuration at ZIP root or in
-// fl_server_patch/. Archive filenames never become destination paths.
+// Install accepts the library, public configuration, and ancillary text files at
+// ZIP root or in fl_server_patch/. Only the library and configuration are installed.
+// Archive filenames never become destination paths.
 func (s *Service) Install(clusterName string, reader io.ReaderAt, size int64) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -54,7 +55,15 @@ func (s *Service) Install(clusterName string, reader io.ReaderAt, size int64) (s
 			limit = MaxUpload
 		case configName, cpuName:
 		default:
-			return "", fmt.Errorf("ZIP 包含不支持的文件：%s", item.Name)
+			if strings.Contains(name, "/") {
+				return "", fmt.Errorf("ZIP 包含不支持的文件：%s", item.Name)
+			}
+			switch strings.ToLower(path.Ext(name)) {
+			case ".md", ".txt", ".log":
+				continue // Ancillary files are never opened, decompressed, or installed.
+			default:
+				return "", fmt.Errorf("ZIP 包含不支持的文件：%s", item.Name)
+			}
 		}
 		if _, exists := files[name]; exists {
 			return "", fmt.Errorf("ZIP 文件重复：%s", name)
