@@ -19,7 +19,8 @@ type DstConfig struct {
 	// ContainerMode 由 DST_ADMIN_CONTAINER_MODE 环境变量决定，不写入配置文件。
 	// 为 true 时，前端会锁定 steamcmd/force_install_dir/cluster 等由 Docker 镜像
 	// 固定路径决定的字段，改用 volume 挂载来适配不同的存档/安装路径。
-	ContainerMode bool `json:"container_mode"`
+	ContainerMode    bool `json:"container_mode"`
+	FlPatchSupported bool `json:"fl_patch_supported"`
 }
 
 type Config interface {

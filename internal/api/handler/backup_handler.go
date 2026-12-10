@@ -30,6 +30,7 @@ func (h *BackupHandler) RegisterRoute(router *gin.RouterGroup) {
 	router.PUT("/api/game/backup", h.RenameBackup)
 	router.GET("/api/game/backup/download", h.DownloadBackup)
 	router.POST("/api/game/backup/upload", h.UploadBackup)
+	router.GET("/api/game/backup/restore", h.RestoreBackup)
 	router.GET("/backup/restore", h.RestoreBackup)
 	router.POST("/api/game/backup/snapshot/setting", h.SaveBackupSnapshotsSetting)
 	router.GET("/api/game/backup/snapshot/setting", h.GetBackupSnapshotsSetting)
@@ -82,6 +83,7 @@ func (h *BackupHandler) DownloadBackup(ctx *gin.Context) {
 // @Success 200 {object} response.Response
 // @Router /api/game/backup [get]
 func (h *BackupHandler) GetBackupList(ctx *gin.Context) {
+	ctx.Header("Cache-Control", "no-store")
 	clusterName := context.GetClusterName(ctx)
 	ctx.JSON(http.StatusOK, response.Response{
 		Code: 200,
@@ -125,7 +127,7 @@ func (h *BackupHandler) RenameBackup(ctx *gin.Context) {
 // @Produce json
 // @Param backupName query string true "备份文件名"
 // @Success 200 {object} response.Response
-// @Router /backup/restore [get]
+// @Router /api/game/backup/restore [get]
 func (h *BackupHandler) RestoreBackup(ctx *gin.Context) {
 	backupName := ctx.Query("backupName")
 
@@ -249,6 +251,7 @@ func (h *BackupHandler) GetBackupSnapshotsSetting(ctx *gin.Context) {
 // @Success 200 {object} response.Response
 // @Router /api/game/backup/snapshot/list [get]
 func (h *BackupHandler) BackupSnapshotsList(ctx *gin.Context) {
+	ctx.Header("Cache-Control", "no-store")
 	clusterName := context.GetClusterName(ctx)
 
 	var snapshotBackupList []backup.BackupInfo

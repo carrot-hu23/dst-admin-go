@@ -306,6 +306,11 @@ func (h *DstApiHandler) GiteeProxy(c *gin.Context) {
 
 	// 复制响应头
 	for key, values := range resp.Header {
+		// Keep the panel's cache policy for browsers and shared caches.
+		switch http.CanonicalHeaderKey(key) {
+		case "Cache-Control", "Expires", "Surrogate-Control", "Cdn-Cache-Control", "Cloudflare-Cdn-Cache-Control":
+			continue
+		}
 		for _, value := range values {
 			c.Header(key, value)
 		}

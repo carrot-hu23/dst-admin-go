@@ -23,6 +23,16 @@ type ScheduleService struct {
 	gameProcess game.Process
 }
 
+// TaskCron keeps the wall-clock fields of older TZ-prefixed schedules.
+// All panel tasks use the scheduler's fixed UTC+8 offset.
+func TaskCron(expression string) string {
+	fields := strings.Fields(expression)
+	if len(fields) > 0 && (strings.HasPrefix(fields[0], "TZ=") || strings.HasPrefix(fields[0], "CRON_TZ=")) {
+		fields = fields[1:]
+	}
+	return strings.Join(fields, " ")
+}
+
 func NewScheduleService(
 	db *gorm.DB,
 	gameProcess game.Process,
@@ -30,7 +40,7 @@ func NewScheduleService(
 	updateService update.Update,
 	dstConfigService dstConfig.Config,
 ) *ScheduleService {
-	c := cron.New()
+	c := cron.New(cron.WithLocation(time.FixedZone("UTC+8", 8*60*60)))
 
 	// 创建策略上下文
 	strategyContext := &StrategyContext{
@@ -74,7 +84,7 @@ func (s *ScheduleService) Stop() {
 
 // AddJob 添加定时任务
 func (s *ScheduleService) AddJob(task *model.JobTask) error {
-	entryID, err := s.cron.AddFunc(task.Cron, func() {
+	entryID, err := s.cron.AddFunc(TaskCron(task.Cron), func() {
 		// 发送公告
 		s.sendAnnouncement(task.ClusterName, task.Announcement, task.Sleep, task.Times)
 
@@ -140,7 +150,7 @@ func (s *ScheduleService) GetJobs() []map[string]interface{} {
 			"next":         entry.Next,
 			"prev":         entry.Prev,
 			"valid":        entry.Valid(),
-			"cron":         task.Cron,
+			"cron":         TaskCron(task.Cron),
 			"comment":      task.Comment,
 			"category":     task.Category,
 			"announcement": task.Announcement,
@@ -176,25 +186,9 @@ func (s *ScheduleService) initDBTasks() {
 
 	for i := range jobTaskList {
 		task := &jobTaskList[i]
-		entryID, err := s.cron.AddFunc(task.Cron, func() {
-			// 发送公告
-			s.sendAnnouncement(task.ClusterName, task.Announcement, task.Sleep, task.Times)
-
-			// 执行策略
-			strategy, exists := s.strategyMap[task.Category]
-			if exists {
-				strategy.Execute(task.ClusterName, task.Uuid)
-			} else {
-				log.Printf("未找到策略: %s", task.Category)
-			}
-		})
-
-		if err != nil {
+		if err := s.AddJob(task); err != nil {
 			log.Println("初始化任务失败", err)
-			continue
 		}
-
-		s.cache.Store(entryID, task.ID)
 	}
 }
 

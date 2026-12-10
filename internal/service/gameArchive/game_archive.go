@@ -6,6 +6,7 @@ import (
 	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/pkg/utils/luaUtils"
 	"dst-admin-go/internal/service/archive"
+	"dst-admin-go/internal/service/flpatch"
 	"dst-admin-go/internal/service/gameConfig"
 	"dst-admin-go/internal/service/level"
 	"fmt"
@@ -27,13 +28,15 @@ type GameArchive struct {
 	gameConfig *gameConfig.GameConfig
 	level      *level.LevelService
 	archive    *archive.PathResolver
+	patch      *flpatch.Service
 }
 
-func NewGameArchive(gameConfig *gameConfig.GameConfig, level *level.LevelService, archive *archive.PathResolver) *GameArchive {
+func NewGameArchive(gameConfig *gameConfig.GameConfig, level *level.LevelService, archive *archive.PathResolver, patch *flpatch.Service) *GameArchive {
 	return &GameArchive{
 		gameConfig: gameConfig,
 		level:      level,
 		archive:    archive,
+		patch:      patch,
 	}
 }
 
@@ -149,10 +152,11 @@ func (d *GameArchive) GetGameArchive(clusterName string) GameArchiveInfo {
 		clusterIni, _ := d.gameConfig.GetClusterIni(clusterName)
 		password := clusterIni.ClusterPassword
 		serverIni := d.level.GetServerIni(path.Join(basePath, "Master", "server.ini"), true)
-		wanip := config.Cfg.WanIP
-		if wanip != "" {
-
-		} else {
+		wanip := d.patch.DirectConnectHost(clusterName)
+		if wanip == "" {
+			wanip = strings.TrimSpace(config.Cfg.WanIP)
+		}
+		if wanip == "" {
 			ipv4, err := d.GetPublicIP()
 			if err != nil {
 				wanip, _ = d.GetPrivateIP()
