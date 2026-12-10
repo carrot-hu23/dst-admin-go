@@ -21,6 +21,7 @@ import (
 	"dst-admin-go/internal/service/player"
 	"dst-admin-go/internal/service/schedule"
 	"dst-admin-go/internal/service/update"
+	"net/http"
 	"time"
 
 	"github.com/gin-contrib/sessions"
@@ -32,8 +33,33 @@ import (
 	"gorm.io/gorm"
 )
 
+const panelVersion = "1.6.4-fl"
+const versionPath = "/api/version"
+
+// File-serving errors can clear Cache-Control before writing their status.
+type noStoreWriter struct {
+	gin.ResponseWriter
+}
+
+func (w noStoreWriter) WriteHeader(status int) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w noStoreWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func NewRoute(cfg *config.Config, db *gorm.DB) *gin.Engine {
-	app := gin.Default()
+	app := gin.New()
+	app.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{versionPath}}), gin.Recovery())
+	app.Use(func(ctx *gin.Context) {
+		if ctx.FullPath() == "/assets/*filepath" {
+			return
+		}
+		if ctx.Request.Method == http.MethodGet || ctx.Request.Method == http.MethodHead {
+			ctx.Writer = noStoreWriter{ctx.Writer}
+			ctx.Header("Cache-Control", "no-store")
+		}
+	})
 	store := memstore.NewStore([]byte("secret"))
 	store.Options(sessions.Options{
 		Path:     "/",
@@ -43,6 +69,10 @@ func NewRoute(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	app.Use(sessions.Sessions("token", store))
 	app.Use(middleware.Recover)
 
+	app.GET(versionPath, func(ctx *gin.Context) {
+		ctx.Header("Cache-Control", "no-store")
+		ctx.JSON(200, gin.H{"version": panelVersion})
+	})
 	app.GET("/hello", func(ctx *gin.Context) {
 		ctx.String(200, "Hello! Dont starve together")
 	})
@@ -70,12 +100,12 @@ func RegisterStaticFile(app *gin.Engine) {
 		if r := recover(); r != nil {
 		}
 	}()
-	app.Use(func(context *gin.Context) {
-		context.Writer.Header().Set("Cache-Control", "public, max-age=30672000")
-	})
 	app.LoadHTMLGlob("dist/index.html") // 添加入口index.html
 	//r.LoadHTMLFiles("dist//*") // 添加资源路径
-	app.Static("/assets", "./dist/assets")
+	assets := app.Group("/assets", func(ctx *gin.Context) {
+		ctx.Header("Cache-Control", "public, max-age=30672000")
+	})
+	assets.Static("", "./dist/assets")
 	app.Static("/misc", "./dist/misc")
 	app.Static("/static/js", "./dist/static/js")                         // 添加资源路径
 	app.Static("/static/css", "./dist/static/css")                       // 添加资源路径
@@ -103,7 +133,7 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 	backupService := backup.NewBackupService(resolverService, dstConfigService, gameProcess)
 	levelService := level.NewLevelService(gameProcess, dstConfigService, resolverService, levelConfigUtils)
 	playerService := player.NewPlayerService(resolverService)
-	gameArchiveService := gameArchive.NewGameArchive(gameConfigService, levelService, resolverService)
+	gameArchiveService := gameArchive.NewGameArchive(gameConfigService, levelService, resolverService, patchService)
 	modService := mod.NewModService(db, dstConfigService, resolverService)
 	scheduleService := schedule.NewScheduleService(db, gameProcess, backupService, updateService, dstConfigService)
 

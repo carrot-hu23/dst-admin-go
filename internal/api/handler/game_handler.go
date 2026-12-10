@@ -329,7 +329,6 @@ func (p *GameHandler) SystemInfoStream(ctx *gin.Context) {
 
 	// 设置SSE响应头
 	ctx.Header("Content-Type", "text/event-stream")
-	ctx.Header("Cache-Control", "no-cache")
 	ctx.Header("Connection", "keep-alive")
 	ctx.Header("X-Accel-Buffering", "no")
 

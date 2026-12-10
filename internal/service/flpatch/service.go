@@ -127,6 +127,46 @@ func libraryVersion(path string) (string, error) {
 	return version, nil
 }
 
+func mainConfig(dir string, metadata Metadata) (string, bool, error) {
+	data, err := readLimited(filepath.Join(dir, configName), 128*1024)
+	if errors.Is(err, os.ErrNotExist) {
+		return metadata.DefaultConfig, false, nil
+	}
+	return string(data), err == nil, err
+}
+
+// DirectConnectHost reads the saved migration settings without scanning running worlds.
+func (s *Service) DirectConnectHost(clusterName string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	config, dir, err := s.paths(clusterName)
+	if err != nil || !dstConfig.PerformancePatchEnabled(config.Bin) {
+		return ""
+	}
+	metadata, err := libraryMetadata(filepath.Join(dir, libraryName))
+	if err != nil || metadata.Source != "patch" {
+		return ""
+	}
+	text, _, err := mainConfig(dir, metadata)
+	if err != nil {
+		return ""
+	}
+	values, err := validateConfig(text, metadata)
+	if err != nil {
+		return ""
+	}
+	for _, field := range metadata.Schema {
+		if _, set := values[field.Key]; !set {
+			values[field.Key] = field.Default
+		}
+	}
+	host := values["migration_host"]
+	if boolValue(values, "migration_force_direct", false) && validHost(host) {
+		return host
+	}
+	return ""
+}
+
 func (s *Service) Get(clusterName string) (Status, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -159,22 +199,20 @@ func (s *Service) Get(clusterName string) (Status, error) {
 		return result, nil
 	}
 	result.Schema, result.Aliases = metadata.Schema, metadata.Aliases
-	result.DefaultConfig, result.Config = metadata.DefaultConfig, metadata.DefaultConfig
+	result.DefaultConfig = metadata.DefaultConfig
 	result.MetadataSource = metadata.Source
 	if metadata.Source == "patch" {
 		result.DefaultVersion = result.Version
 	}
-	data, err := readLimited(filepath.Join(dir, configName), 128*1024)
-	if err == nil {
-		result.Config, result.ConfigExists = string(data), true
-	} else if !errors.Is(err, os.ErrNotExist) {
+	result.Config, result.ConfigExists, err = mainConfig(dir, metadata)
+	if err != nil {
 		return result, err
 	}
 	_, err = validateConfig(result.Config, metadata)
 	if err != nil {
 		result.ConfigError = err.Error()
 	}
-	data, err = readLimited(filepath.Join(dir, cpuName), 128*1024)
+	data, err := readLimited(filepath.Join(dir, cpuName), 128*1024)
 	if err == nil {
 		result.CPUConfig = string(data)
 	} else if !errors.Is(err, os.ErrNotExist) {

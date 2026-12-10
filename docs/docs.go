@@ -2155,7 +2155,7 @@ const docTemplate = `{
                 }
             }
         },
-        "/backup/restore": {
+        "/api/game/backup/restore": {
             "get": {
                 "description": "从备份文件恢复游戏存档",
                 "consumes": [
