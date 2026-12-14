@@ -1636,7 +1636,7 @@ paths:
       summary: 更新用户信息
       tags:
       - user
-  /backup/restore:
+  /api/game/backup/restore:
     get:
       consumes:
       - application/json

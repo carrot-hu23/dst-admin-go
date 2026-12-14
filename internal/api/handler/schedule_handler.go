@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/robfig/cron/v3"
@@ -29,6 +30,9 @@ func (h *ScheduleHandler) RegisterRoute(router *gin.RouterGroup) {
 		task.GET("", h.GetJobTaskList)
 		task.POST("", h.AddJobTask)
 		task.DELETE("", h.DeleteJobTask)
+		task.GET("/time", func(ctx *gin.Context) {
+			ctx.JSON(http.StatusOK, gin.H{"unixMs": time.Now().UnixMilli()})
+		})
 		task.GET("/instruct", h.GetInstructList)
 	}
 }
@@ -99,6 +103,7 @@ func (h *ScheduleHandler) AddJobTask(ctx *gin.Context) {
 	}
 
 	// 校验 cron
+	jobTask.Cron = schedule.TaskCron(jobTask.Cron)
 	if jobTask.Cron == "" {
 		ctx.JSON(http.StatusBadRequest, response.Response{
 			Code: 400,

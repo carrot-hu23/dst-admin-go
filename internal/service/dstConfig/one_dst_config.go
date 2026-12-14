@@ -173,6 +173,7 @@ func (o *OneDstConfig) GetDstConfig(clusterName string) (DstConfig, error) {
 		dstConfig.Bin = 32
 	}
 	dstConfig.ContainerMode = os.Getenv("DST_ADMIN_CONTAINER_MODE") == "true"
+	dstConfig.FlPatchSupported = runtime.GOOS == "linux" && runtime.GOARCH == "amd64"
 	return dstConfig, nil
 }
 

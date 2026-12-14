@@ -1,12 +1,16 @@
 package game
 
 import (
-	"dst-admin-go/internal/pkg/utils/dstUtils"
 	"dst-admin-go/internal/pkg/utils/shellUtils"
 	"dst-admin-go/internal/service/dstConfig"
+	"dst-admin-go/internal/service/flpatch"
 	"dst-admin-go/internal/service/levelConfig"
+	"dst-admin-go/internal/service/moddownload"
+	"errors"
+	"fmt"
 	"log"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -16,12 +20,16 @@ type LinuxProcess struct {
 	dstConfig        dstConfig.Config
 	levelConfigUtils *levelConfig.LevelConfigUtils
 	mu               sync.Mutex // 保护启动/停止操作，防止并发执行
+	patch            *flpatch.Service
+	repair           *moddownload.Service
 }
 
-func NewLinuxProcess(dstConfig dstConfig.Config, levelConfigUtils *levelConfig.LevelConfigUtils) *LinuxProcess {
+func NewLinuxProcess(dstConfig dstConfig.Config, levelConfigUtils *levelConfig.LevelConfigUtils, patch *flpatch.Service, repair *moddownload.Service) *LinuxProcess {
 	return &LinuxProcess{
 		dstConfig:        dstConfig,
 		levelConfigUtils: levelConfigUtils,
+		patch:            patch,
+		repair:           repair,
 	}
 }
 
@@ -33,6 +41,12 @@ func (p *LinuxProcess) Start(clusterName, levelName string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if err := p.repair.Ensure(clusterName); err != nil {
+		return err
+	}
+	if _, _, _, err := p.patch.LaunchSettings(clusterName); err != nil {
+		return err
+	}
 	err := p.stop(clusterName, levelName)
 	if err != nil {
 		return err
@@ -45,7 +59,7 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 	if err != nil {
 		return err
 	}
-	bin := cluster.Bin
+	bin := dstConfig.BaseBin(cluster.Bin)
 	dstInstallDir := cluster.Force_install_dir
 	if cluster.Beta == 1 {
 		dstInstallDir = dstInstallDir + "-beta"
@@ -53,36 +67,46 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 	ugcDirectory := cluster.Ugc_directory
 	persistent_storage_root := cluster.Persistent_storage_root
 	conf_dir := cluster.Conf_dir
-	var startCmd = ""
-
-	dstInstallDir = dstUtils.EscapePath(dstInstallDir)
-	log.Println(dstInstallDir)
-	sessionName := p.SessionName(clusterName, levelName)
-	if bin == 64 {
-		startCmd = "cd " + dstInstallDir + "/bin64 ; screen -d -m -S \"" + sessionName + "\"  ./dontstarve_dedicated_server_nullrenderer_x64 -console -cluster " + clusterName + " -shard " + levelName
-	} else if bin == 100 {
-		startCmd = "cd " + dstInstallDir + "/bin64 ; screen -d -m -S \"" + sessionName + "\"  ./dontstarve_dedicated_server_nullrenderer_x64_luajit -console -cluster " + clusterName + " -shard " + levelName
-	} else if bin == 86 {
-		startCmd = "cd " + dstInstallDir + "/bin64 ; screen -d -m -S \"" + sessionName + "\" box86 ./dontstarve_dedicated_server_nullrenderer_x64 -console -cluster " + clusterName + " -shard " + levelName
-	} else if bin == 2664 {
-		startCmd = "cd " + dstInstallDir + "/bin64 ; screen -d -m -S \"" + sessionName + "\" box64 ./dontstarve_dedicated_server_nullrenderer_x64 -console -cluster " + clusterName + " -shard " + levelName
-	} else {
-		startCmd = "cd " + dstInstallDir + "/bin ; screen -d -m -S \"" + sessionName + "\"  ./dontstarve_dedicated_server_nullrenderer -console -cluster " + clusterName + " -shard " + levelName
+	managed, _, patchEnv, err := p.patch.LaunchSettings(clusterName)
+	if err != nil {
+		return err
 	}
+	sessionName := p.SessionName(clusterName, levelName)
+	binDir := "bin64"
+	executable := "./dontstarve_dedicated_server_nullrenderer_x64"
+	prefix := []string{}
+	switch bin {
+	case 64:
+	case 100:
+		executable += "_luajit"
+	case 86:
+		prefix = append(prefix, "box86")
+	case 2664:
+		prefix = append(prefix, "box64")
+	default:
+		binDir, executable = "bin", "./dontstarve_dedicated_server_nullrenderer"
+	}
+	args := []string{"-d", "-m", "-S", sessionName}
+	if managed {
+		args = append(args, "env")
+		args = append(args, patchEnv...)
+	}
+	args = append(args, prefix...)
+	args = append(args, executable, "-console", "-cluster", clusterName, "-shard", levelName)
 
 	if ugcDirectory != "" {
-		startCmd += " -ugc_directory " + ugcDirectory
+		args = append(args, "-ugc_directory", ugcDirectory)
 	}
 	if persistent_storage_root != "" {
-		startCmd += " -persistent_storage_root " + persistent_storage_root
+		args = append(args, "-persistent_storage_root", persistent_storage_root)
 	}
 	if conf_dir != "" {
-		startCmd += " -conf_dir " + conf_dir
+		args = append(args, "-conf_dir", conf_dir)
 	}
-	startCmd += "  ;"
-	log.Println("正在启动世界", "cluster: ", clusterName, "level: ", levelName, "command: ", startCmd)
-	_, err = shellUtils.Shell(startCmd)
-	return err
+	cmd := exec.Command("screen", args...)
+	cmd.Dir = filepath.Join(dstInstallDir, binDir)
+	log.Println("正在启动世界", "cluster:", clusterName, "level:", levelName, "补丁由面板管理:", managed)
+	return cmd.Run()
 }
 
 func (p *LinuxProcess) shutdownLevel(clusterName, levelName string) error {
@@ -144,6 +168,12 @@ func (p *LinuxProcess) StartAll(clusterName string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if err := p.repair.Ensure(clusterName); err != nil {
+		return err
+	}
+	if _, _, _, err := p.patch.LaunchSettings(clusterName); err != nil {
+		return err
+	}
 	err := p.stopAll(clusterName)
 	if err != nil {
 		return err
@@ -153,6 +183,7 @@ func (p *LinuxProcess) StartAll(clusterName string) error {
 		return err
 	}
 	var wg sync.WaitGroup
+	errorsByLevel := make([]error, len(config.LevelList))
 	wg.Add(len(config.LevelList))
 	for i := range config.LevelList {
 		go func(i int) {
@@ -160,19 +191,21 @@ func (p *LinuxProcess) StartAll(clusterName string) error {
 				wg.Done()
 				if r := recover(); r != nil {
 					log.Println(r)
+					errorsByLevel[i] = fmt.Errorf("启动世界异常：%v", r)
 				}
 			}()
 			levelName := config.LevelList[i].File
 			err := p.launchLevel(clusterName, levelName)
 			if err != nil {
 				log.Println(err)
+				errorsByLevel[i] = fmt.Errorf("%s: %w", levelName, err)
 				return
 			}
 		}(i)
 	}
 	ClearScreen()
 	wg.Wait()
-	return nil
+	return errors.Join(errorsByLevel...)
 }
 
 func (p *LinuxProcess) StopAll(clusterName string) error {
