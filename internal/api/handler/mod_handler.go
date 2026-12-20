@@ -90,10 +90,40 @@ func (h *ModHandler) GetModInfo(ctx *gin.Context) {
 		return
 	}
 
+	response.OkWithData(h.modResponse(modinfo, ctx.Query("view") == "summary"), ctx)
+}
+
+func (h *ModHandler) modResponse(modinfo *model.ModInfo, summary bool) gin.H {
+	if summary {
+		// 未打开配置的模组也要能按原有规则保存默认值，省略选项说明和候选值。
+		var config struct {
+			Author      string `json:"author"`
+			Version     any    `json:"version"`
+			Description string `json:"description"`
+			Options     []struct {
+				Name    string `json:"name"`
+				Default any    `json:"default"`
+			} `json:"configuration_options"`
+		}
+		_ = json.Unmarshal([]byte(modinfo.ModConfig), &config)
+		defaults := make(map[string]any)
+		for _, opt := range config.Options {
+			if opt.Name != "" && opt.Name != "null" && opt.Default != "" && opt.Default != nil {
+				defaults[opt.Name] = opt.Default
+			}
+		}
+		return gin.H{
+			"modid": modinfo.Modid, "name": modinfo.Name, "update": modinfo.Update,
+			"img": h.modService.Thumbnails.URL(modinfo.Img), "last_time": modinfo.LastTime,
+			"option_defaults": defaults,
+			"mod_config":      gin.H{"author": config.Author, "version": config.Version, "description": config.Description},
+		}
+	}
+
 	var modConfig map[string]interface{}
 	_ = json.Unmarshal([]byte(modinfo.ModConfig), &modConfig)
 
-	modData := map[string]interface{}{
+	return gin.H{
 		"auth":          modinfo.Auth,
 		"consumer_id":   modinfo.ConsumerAppid,
 		"creator_appid": modinfo.CreatorAppid,
@@ -107,8 +137,6 @@ func (h *ModHandler) GetModInfo(ctx *gin.Context) {
 		"mod_config":    modConfig,
 		"update":        modinfo.Update,
 	}
-
-	response.OkWithData(modData, ctx)
 }
 
 // GetMyModList 获取我的mod列表
@@ -126,26 +154,10 @@ func (h *ModHandler) GetMyModList(ctx *gin.Context) {
 		return
 	}
 
-	var modDataList []map[string]interface{}
-	for _, modinfo := range modInfos {
-		var modConfig map[string]interface{}
-		_ = json.Unmarshal([]byte(modinfo.ModConfig), &modConfig)
-
-		modData := map[string]interface{}{
-			"auth":          modinfo.Auth,
-			"consumer_id":   modinfo.ConsumerAppid,
-			"creator_appid": modinfo.CreatorAppid,
-			"description":   modinfo.Description,
-			"file_url":      modinfo.FileUrl,
-			"modid":         modinfo.Modid,
-			"img":           modinfo.Img,
-			"last_time":     modinfo.LastTime,
-			"name":          modinfo.Name,
-			"v":             modinfo.V,
-			"mod_config":    modConfig,
-			"update":        modinfo.Update,
-		}
-		modDataList = append(modDataList, modData)
+	summary := ctx.Query("view") == "summary"
+	modDataList := make([]gin.H, 0, len(modInfos))
+	for i := range modInfos {
+		modDataList = append(modDataList, h.modResponse(&modInfos[i], summary))
 	}
 
 	response.OkWithData(modDataList, ctx)
@@ -291,25 +303,7 @@ func (h *ModHandler) UpdateMod(ctx *gin.Context) {
 		return
 	}
 
-	var modConfig map[string]interface{}
-	_ = json.Unmarshal([]byte(modinfo.ModConfig), &modConfig)
-
-	modData := map[string]interface{}{
-		"auth":          modinfo.Auth,
-		"consumer_id":   modinfo.ConsumerAppid,
-		"creator_appid": modinfo.CreatorAppid,
-		"description":   modinfo.Description,
-		"file_url":      modinfo.FileUrl,
-		"modid":         modinfo.Modid,
-		"img":           modinfo.Img,
-		"last_time":     modinfo.LastTime,
-		"name":          modinfo.Name,
-		"v":             modinfo.V,
-		"mod_config":    modConfig,
-		"update":        modinfo.Update,
-	}
-
-	response.OkWithData(modData, ctx)
+	response.OkWithData(h.modResponse(modinfo, ctx.Query("view") == "summary"), ctx)
 }
 
 // AddModInfoFile 手动添加模组

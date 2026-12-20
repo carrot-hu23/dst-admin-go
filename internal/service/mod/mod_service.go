@@ -39,105 +39,27 @@ const (
 	language    = 6
 )
 
-func steamAuthorProfileURL(steamID string) string {
-	if steamID == "" {
-		return ""
-	}
-	return fmt.Sprintf("https://steamcommunity.com/profiles/%s/", steamID)
-}
-
-func steamIDFromAuthor(author string) string {
-	author = strings.TrimSpace(author)
-	if author == "" {
-		return ""
-	}
-	if matched, _ := regexp.MatchString(`^\d{17}$`, author); matched {
-		return author
-	}
-	re := regexp.MustCompile(`profiles/(\d{17})`)
-	matches := re.FindStringSubmatch(author)
-	if len(matches) > 1 {
-		return matches[1]
-	}
-	return ""
-}
-
-func fetchSteamPersonaNames(steamIDs []string) map[string]string {
-	result := make(map[string]string)
-	seen := make(map[string]bool)
-	unique := make([]string, 0, len(steamIDs))
-	for _, steamID := range steamIDs {
-		steamID = steamIDFromAuthor(steamID)
-		if steamID == "" || seen[steamID] {
-			continue
-		}
-		seen[steamID] = true
-		unique = append(unique, steamID)
-	}
-	if len(unique) == 0 {
-		return result
-	}
-
-	client := &http.Client{Timeout: 8 * time.Second}
-	for i := 0; i < len(unique); i += 100 {
-		end := i + 100
-		if end > len(unique) {
-			end = len(unique)
-		}
-		data := url.Values{}
-		data.Set("key", steamAPIKey)
-		data.Set("steamids", strings.Join(unique[i:end], ","))
-		urlStr := "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?" + data.Encode()
-		resp, err := client.Get(urlStr)
-		if err != nil {
-			continue
-		}
-		func() {
-			defer resp.Body.Close()
-			var payload struct {
-				Response struct {
-					Players []struct {
-						SteamID     string `json:"steamid"`
-						PersonaName string `json:"personaname"`
-					} `json:"players"`
-				} `json:"response"`
-			}
-			if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-				return
-			}
-			for _, player := range payload.Response.Players {
-				if player.SteamID != "" && player.PersonaName != "" {
-					result[player.SteamID] = player.PersonaName
-				}
-			}
-		}()
-	}
-	return result
-}
-
-func steamPersonaName(steamID string) string {
-	steamID = steamIDFromAuthor(steamID)
-	if steamID == "" {
-		return ""
-	}
-	if names := fetchSteamPersonaNames([]string{steamID}); names[steamID] != "" {
-		return names[steamID]
-	}
-	return steamID
-}
-
 type ModService struct {
 	db           *gorm.DB
 	dstConfig    dstConfig.Config
 	pathResolver *archive.PathResolver
+	Thumbnails   *ThumbnailCache
 }
 
-func NewModService(db *gorm.DB, config dstConfig.Config, pathResolver *archive.PathResolver) *ModService {
-	return &ModService{
+func NewModService(db *gorm.DB, config dstConfig.Config, pathResolver *archive.PathResolver, dataDir string) *ModService {
+	s := &ModService{
 		db:           db,
 		dstConfig:    config,
 		pathResolver: pathResolver,
+		Thumbnails:   newThumbnailCache(dataDir),
 	}
+	go func() {
+		var images []string
+		if err := db.Model(&model.ModInfo{}).Where("img <> ''").Pluck("img", &images).Error; err == nil {
+			s.Thumbnails.warm(images)
+		}
+	}()
+	return s
 }
 
 // SearchResult 搜索结果
@@ -312,17 +234,6 @@ func (s *ModService) SearchModList(text string, page, size int, lang string) (*S
 		}
 	}
 
-	authorIDs := make([]string, 0, len(modList))
-	for _, mod := range modList {
-		authorIDs = append(authorIDs, mod.Author)
-	}
-	authorNames := fetchSteamPersonaNames(authorIDs)
-	for i := range modList {
-		if name := authorNames[steamIDFromAuthor(modList[i].Author)]; name != "" {
-			modList[i].Author = name
-		}
-	}
-
 	return &SearchResult{
 		Page:      page,
 		Size:      size,
@@ -372,7 +283,7 @@ func (s *ModService) SubscribeModByModId(clusterName, modId, lang string) (*mode
 
 	data2 := dataList[0].(map[string]interface{})
 	img := data2["preview_url"].(string)
-	auth := steamPersonaName(data2["creator"].(string))
+	auth, _ := data2["creator"].(string)
 
 	name := data2["title"].(string)
 	lastTime := data2["time_updated"].(float64)
@@ -452,22 +363,7 @@ func (s *ModService) SubscribeModByModId(clusterName, modId, lang string) (*mode
 func (s *ModService) GetMyModList() ([]model.ModInfo, error) {
 	var modInfos []model.ModInfo
 	err := s.db.Find(&modInfos).Error
-	if err != nil {
-		return modInfos, err
-	}
-	authorIDs := make([]string, 0, len(modInfos))
-	for _, modInfo := range modInfos {
-		if steamID := steamIDFromAuthor(modInfo.Auth); steamID != "" {
-			authorIDs = append(authorIDs, steamID)
-		}
-	}
-	authorNames := fetchSteamPersonaNames(authorIDs)
-	for i := range modInfos {
-		if name := authorNames[steamIDFromAuthor(modInfos[i].Auth)]; name != "" {
-			modInfos[i].Auth = name
-		}
-	}
-	return modInfos, nil
+	return modInfos, err
 }
 
 // GetModByModId 根据modId获取模组
@@ -1021,7 +917,7 @@ func (s *ModService) searchModInfoByWorkshopId(modID int) ModInfo {
 	}
 
 	img := data2["preview_url"].(string)
-	auth := steamPersonaName(data2["creator"].(string))
+	auth, _ := data2["creator"].(string)
 
 	modId := data2["publishedfileid"].(string)
 	name := data2["title"].(string)
@@ -1050,7 +946,7 @@ func (s *ModService) getLocalModInfo(clusterName, lang, modId string) (*model.Mo
 		CreatorAppid:  0,
 		Description:   "",
 		Modid:         modId,
-		Img:           "xxx",
+		Img:           "",
 		LastTime:      0,
 		Name:          modId,
 		V:             "",
@@ -1134,7 +1030,7 @@ func (s *ModService) getModInfo2(modID string) (*model.ModInfo, error) {
 
 	data2 := dataList[0].(map[string]interface{})
 	img := data2["preview_url"].(string)
-	auth := steamPersonaName(data2["creator"].(string))
+	auth, _ := data2["creator"].(string)
 
 	modId := data2["publishedfileid"].(string)
 	name := data2["title"].(string)

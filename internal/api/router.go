@@ -33,7 +33,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const panelVersion = "1.6.5"
+const panelVersion = "1.6.5.1"
 const versionPath = "/api/version"
 
 // File-serving errors can clear Cache-Control before writing their status.
@@ -52,7 +52,7 @@ func NewRoute(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	app := gin.New()
 	app.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{versionPath}}), gin.Recovery())
 	app.Use(func(ctx *gin.Context) {
-		if ctx.FullPath() == "/assets/*filepath" {
+		if ctx.FullPath() == "/assets/*filepath" || ctx.FullPath() == mod.ThumbnailPath+":key" {
 			return
 		}
 		if ctx.Request.Method == http.MethodGet || ctx.Request.Method == http.MethodHead {
@@ -135,7 +135,7 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 	levelService := level.NewLevelService(gameProcess, dstConfigService, resolverService, levelConfigUtils)
 	playerService := player.NewPlayerService(resolverService)
 	gameArchiveService := gameArchive.NewGameArchive(gameConfigService, levelService, resolverService, patchService)
-	modService := mod.NewModService(db, dstConfigService, resolverService)
+	modService := mod.NewModService(db, dstConfigService, resolverService, cfg.DataDir)
 	scheduleService := schedule.NewScheduleService(db, gameProcess, backupService, updateService, dstConfigService)
 
 	dstMapGenerator := dstMap.NewDSTMapGenerator()
@@ -163,6 +163,10 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 
 	// 中间件
 	router.Use(middleware.Authentication(loginService))
+	// 缩略图属于面板订阅，由浏览器直接加载，不需要世界请求头。
+	router.GET(mod.ThumbnailPath+":key", func(ctx *gin.Context) {
+		modService.Thumbnails.Serve(ctx.Writer, ctx.Request, ctx.Param("key"))
+	})
 	router.Use(middleware.ClusterMiddleware(dstConfigService))
 
 	//  route
