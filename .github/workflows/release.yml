@@ -68,6 +68,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Linux release notes use the previous tag on the mainline.
+          fetch-depth: ${{ matrix.goos == 'linux' && '0' || '1' }}
 
       - name: Download web dist
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -92,31 +95,52 @@ jobs:
           go build -o "$out" cmd/server/main.go
 
       - name: Assemble package
+        id: assemble
         env:
           VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
         run: |
-          stage="dst-admin-go-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
-          mkdir -p "$stage"
-          if [ "${{ matrix.goos }}" = "windows" ]; then
-            cp dst-admin-go.exe "$stage"/
+          if [ "${{ matrix.goos }}" = "linux" ]; then
+            stage="dst-admin-go.${VERSION}"
           else
-            cp dst-admin-go "$stage"/
+            stage="dst-admin-go-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
           fi
-          cp -r dist "$stage"/dist
-          cp -r static "$stage"/static
-          cp config.yml "$stage"/config.yml
-          cp README.md README-EN.md README-ES.md LICENSE "$stage"/ 2>/dev/null || true
-          if [ "${{ matrix.ext }}" = "zip" ]; then
+          mkdir "$stage"
+          cp -r dist static "$stage/"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            cp dst-admin-go.exe config.yml "$stage/"
+            cp README.md README-EN.md README-ES.md LICENSE "$stage"/ 2>/dev/null || true
             (cd "$stage" && zip -qr "../${stage}.zip" .)
           else
+            linux=scripts/release-linux
+            install -m 755 dst-admin-go "$linux"/{start,install_dst_ubuntu,install_dst_centos}.sh "$stage/"
+            install -m 644 "$linux"/{config.yml,dst_config} "$stage/"
+            cp LICENSE "$stage/static/"
+            printf '%s\n' "$VERSION" > "$stage/version.txt"
+            {
+              printf 'DST Admin Go %s（Linux x86-64）\n\n' "$VERSION"
+              cat "$linux/使用文档.txt"
+              printf '\n后端源码 %s/%s/tree/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+            } > "$stage/使用文档.txt"
+            {
+              printf '# %s\n\n' "$VERSION"
+              if previous=$(git describe --tags --first-parent --abbrev=0 HEAD^ 2>/dev/null); then
+                git log --no-merges --format='- %s' "$previous..HEAD"
+              else
+                git log -1 --format='- %s'
+              fi
+              printf '\n'
+              cat "$linux/更新内容.txt"
+            } > "$stage/更新内容.txt"
             tar -czf "${stage}.tar.gz" "$stage"
           fi
+          echo "archive=${stage}.${{ matrix.ext }}" >> "$GITHUB_OUTPUT"
 
       - name: Upload package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: package-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: dst-admin-go-*.${{ matrix.ext }}
+          path: ${{ steps.assemble.outputs.archive }}
+          if-no-files-found: error
 
   docker:
     name: Build and publish container image

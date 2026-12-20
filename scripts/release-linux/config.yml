@@ -1,0 +1,7 @@
+#启动端口
+port: 8082
+#数据库
+database: dst-db
+autoUpdateModinfo:
+    # 是否启用模组配置更新
+    enable: true

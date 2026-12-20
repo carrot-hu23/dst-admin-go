@@ -1,0 +1,9 @@
+steamcmd=/root/steamcmd
+force_install_dir=/root/dst-dedicated-server
+donot_starve_server_directory=
+persistent_storage_root=
+cluster=MyDediServer
+backup=/root/.klei/DoNotStarveTogether/backup
+mod_download_path=/root/.klei/DoNotStarveTogether/download_mod
+bin=64
+beta=0

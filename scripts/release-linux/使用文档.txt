@@ -1,0 +1,29 @@
+全新安装
+1. 解压后进入面板目录，使用对该目录有读写权限的普通用户运行面板。
+2. 已安装 SteamCMD 和饥荒专用服务器时，跳过安装脚本，手动填写 dst_config 中的实际路径和存档名。
+   随包配置以 /root 为示例，请按运行用户的主目录修改。
+3. 如需全新安装游戏，Ubuntu 用户执行 bash install_dst_ubuntu.sh，CentOS 用户执行 bash install_dst_centos.sh。
+   脚本使用系统包管理器安装依赖，下载 SteamCMD 和游戏并写入 dst_config。普通用户需具备 sudo 权限。
+   默认安装目录为 ~/steamcmd 和 ~/dst-dedicated-server，默认存档名为 MyDediServer。
+4. 核对 config.yml 和 dst_config。默认端口为 8082，建议仅向可信网络开放。
+   进入面板目录执行 ./dst-admin-go 可在前台运行。浏览器打开 http://服务器地址:8082 完成初始化。
+5. 后台管理可执行 bash start.sh，按提示选择启动、关闭或重启，也可使用以下命令。
+   bash start.sh start
+   bash start.sh stop
+   bash start.sh restart
+   脚本依赖 flock，日志写入 log.log。它仅管理从本目录用该脚本启动的面板。
+   已使用 systemd 的用户请沿用原有服务管理方式，避免重复启动。
+
+升级
+1. 备份面板目录和数据目录，停止旧面板。若旧版启动脚本会重命名程序，请先用原方式停止旧进程。
+2. 将新包解压到单独目录。更新 dst-admin-go、dist/、static/、version.txt 和使用中的启动脚本。
+3. 保留现有 config.yml、dst_config、数据库、账户数据和存档。若设置了 dataDir，请保留对应目录。
+4. 按原方式启动面板，浏览器按 Ctrl + F5 刷新，核对前后端版本。
+5. 新旧定时任务统一按 UTC+8 执行。曾经使用其他时区的用户请检查任务的下次执行时间。
+
+性能补丁
+共享库单独发布。本包提供面板管理功能，可在 FL 性能补丁页上传补丁 ZIP。
+配置管理需要有效的 v1 元数据。格式说明见 dist/misc/performance-patch-format-v1.md。
+安装补丁或保存配置后，请按需重启世界。
+
+后端许可文本见 static/LICENSE。
