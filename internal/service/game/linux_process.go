@@ -60,10 +60,7 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 		return err
 	}
 	bin := dstConfig.BaseBin(cluster.Bin)
-	dstInstallDir := cluster.Force_install_dir
-	if cluster.Beta == 1 {
-		dstInstallDir = dstInstallDir + "-beta"
-	}
+	dstInstallDir := cluster.InstallDir()
 	ugcDirectory := cluster.Ugc_directory
 	persistent_storage_root := cluster.Persistent_storage_root
 	conf_dir := cluster.Conf_dir

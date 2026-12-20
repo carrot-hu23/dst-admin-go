@@ -35,7 +35,7 @@ func (p *WindowProcess) Start(clusterName, levelName string) error {
 		return fmt.Errorf("性能补丁仅支持 Linux x86-64")
 	}
 	go func() {
-		p.cli.StartLevel(clusterName, levelName, config.Bin, config.Steamcmd, config.Force_install_dir, config.Ugc_directory, config.Persistent_storage_root, config.Conf_dir)
+		p.cli.StartLevel(clusterName, levelName, config.Bin, config.Steamcmd, config.InstallDir(), config.Ugc_directory, config.Persistent_storage_root, config.Conf_dir)
 	}()
 
 	return err

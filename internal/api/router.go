@@ -33,7 +33,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const panelVersion = "1.6.4-fl"
+const panelVersion = "1.6.5"
 const versionPath = "/api/version"
 
 // File-serving errors can clear Cache-Control before writing their status.
@@ -102,10 +102,11 @@ func RegisterStaticFile(app *gin.Engine) {
 	}()
 	app.LoadHTMLGlob("dist/index.html") // 添加入口index.html
 	//r.LoadHTMLFiles("dist//*") // 添加资源路径
+	const assetDir = "./dist/assets"
 	assets := app.Group("/assets", func(ctx *gin.Context) {
 		ctx.Header("Cache-Control", "public, max-age=30672000")
-	})
-	assets.Static("", "./dist/assets")
+	}, precompressedAssets(http.Dir(assetDir)))
+	assets.Static("", assetDir)
 	app.Static("/misc", "./dist/misc")
 	app.Static("/static/js", "./dist/static/js")                         // 添加资源路径
 	app.Static("/static/css", "./dist/static/css")                       // 添加资源路径

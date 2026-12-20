@@ -4,6 +4,7 @@ import (
 	"dst-admin-go/internal/config"
 	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/service/dstConfig"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -130,39 +131,30 @@ func (r *PathResolver) ServerLogPath(cluster string, levelName string) string {
 	return filepath.Join(r.LevelPath(cluster, levelName), "server_log.txt")
 }
 
-func (r *PathResolver) GetUgcWorkshopModPath(clusterName, levelName, workshopId string) string {
-	// dstConfig := dstConfigUtils.GetDstConfig()
-	config, _ := r.dstConfig.GetDstConfig(clusterName)
-	workshopModPath := ""
-	if config.Ugc_directory != "" {
-		workshopModPath = filepath.Join(r.GetUgcModPath(clusterName), "content", "322330", workshopId)
-	} else {
-		workshopModPath = filepath.Join(config.Force_install_dir, "ugc_mods", clusterName, levelName, "content", "322330", workshopId)
+// UgcWorkshopRoot 是 ACF 清单和 content 目录的共同根目录。
+func (r *PathResolver) UgcWorkshopRoot(clusterName, levelName string) (string, error) {
+	config, err := r.dstConfig.GetDstConfig(clusterName)
+	if err != nil {
+		return "", err
 	}
-	return workshopModPath
+	if strings.TrimSpace(levelName) == "" || !filepath.IsLocal(levelName) || filepath.Base(levelName) != levelName || levelName == "." {
+		return "", errors.New("无效的世界目录")
+	}
+	if config.Ugc_directory != "" {
+		return config.Ugc_directory, nil
+	}
+	if config.Force_install_dir == "" || !filepath.IsLocal(clusterName) || filepath.Base(clusterName) != clusterName || clusterName == "." {
+		return "", errors.New("未配置有效的游戏目录或集群")
+	}
+	return filepath.Join(config.InstallDir(), "ugc_mods", clusterName, levelName), nil
 }
 
 func (r *PathResolver) GetUgcModPath(clusterName string) string {
 	config, _ := r.dstConfig.GetDstConfig(clusterName)
-	ugcModPath := ""
 	if config.Ugc_directory != "" {
-		ugcModPath = config.Ugc_directory
-	} else {
-		ugcModPath = filepath.Join(config.Force_install_dir, "ugc_mods")
+		return config.Ugc_directory
 	}
-	return ugcModPath
-}
-
-func (r *PathResolver) GetUgcAcfPath(clusterName, levelName string) string {
-	ugcModPath := r.GetUgcModPath(clusterName)
-	config, _ := r.dstConfig.GetDstConfig(clusterName)
-	p := ""
-	if config.Ugc_directory == "" {
-		p = filepath.Join(ugcModPath, clusterName, levelName, "appworkshop_322330.acf")
-	} else {
-		p = filepath.Join(ugcModPath, "appworkshop_322330.acf")
-	}
-	return p
+	return filepath.Join(config.InstallDir(), "ugc_mods")
 }
 
 func (r *PathResolver) GetModSetup(clusterName string) string {

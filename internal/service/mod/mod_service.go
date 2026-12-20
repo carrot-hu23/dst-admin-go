@@ -603,13 +603,32 @@ func (s *ModService) AddModInfo(clusterName, lang, modid, modinfo, modDownloadPa
 
 // GetUgcModInfo 获取UGC模组信息
 func (s *ModService) GetUgcModInfo(clusterName, levelName string) ([]WorkshopItemDetail, error) {
-	acfPath := s.pathResolver.GetUgcAcfPath(clusterName, levelName)
-	acfWorkshops := s.parseACFFile(acfPath)
+	root, err := s.pathResolver.UgcWorkshopRoot(clusterName, levelName)
+	if err != nil {
+		return nil, err
+	}
+	acfWorkshops, err := s.parseACFFile(filepath.Join(root, "appworkshop_322330.acf"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
 
-	var workshopItemDetails []WorkshopItemDetail
+	workshopItemDetails := []WorkshopItemDetail{}
 	var modIds []string
 	for key := range acfWorkshops {
-		modIds = append(modIds, key)
+		// Steam 的 ACF 清单可能仍保留已删除的缓存，只展示磁盘上存在的目录。
+		info, err := os.Stat(filepath.Join(root, "content", "322330", key))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if info.IsDir() {
+			modIds = append(modIds, key)
+		}
+	}
+	if len(modIds) == 0 {
+		return workshopItemDetails, nil
 	}
 
 	urlStr := "http://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
@@ -670,77 +689,85 @@ func (s *ModService) GetUgcModInfo(clusterName, levelName string) ([]WorkshopIte
 
 // DeleteUgcModFile 删除UGC模组文件
 func (s *ModService) DeleteUgcModFile(clusterName, levelName, workshopId string) error {
-	modFilePath := s.pathResolver.GetUgcWorkshopModPath(clusterName, levelName, workshopId)
-	if fileUtils.Exists(modFilePath) {
-		return fileUtils.DeleteDir(modFilePath)
+	if !workshopIDPattern.MatchString(workshopId) {
+		return errors.New("无效的创意工坊 ID")
 	}
-	return nil
+	root, err := s.pathResolver.UgcWorkshopRoot(clusterName, levelName)
+	if err != nil {
+		return err
+	}
+	modFilePath := filepath.Join(root, "content", "322330", workshopId)
+	info, err := os.Lstat(modFilePath)
+	if os.IsNotExist(err) {
+		return errors.New("模组目录不存在，请刷新列表")
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("模组路径不是普通目录")
+	}
+	return fileUtils.DeleteDir(modFilePath)
 }
 
 // ===== 私有方法 =====
 
+var workshopIDPattern = regexp.MustCompile(`^[1-9][0-9]*$`)
+
 // parseACFFile 解析ACF文件
-func (s *ModService) parseACFFile(filePath string) map[string]WorkshopItem {
+func (s *ModService) parseACFFile(filePath string) (map[string]WorkshopItem, error) {
 	lines, err := fileUtils.ReadLnFile(filePath)
 	if err != nil {
-		log.Println(err)
-		return nil
+		return nil, err
 	}
-	parsingWorkshopItemsInstalled := false
-	workshopItems := make(map[string]WorkshopItem)
-	var currentItemID string
-	var currentItem WorkshopItem
-
+	items := make(map[string]WorkshopItem)
+	inInstalled := false
+	depth := 0
+	var id string
+	var item WorkshopItem
 	for _, line := range lines {
-		if strings.Contains(line, "WorkshopItemsInstalled") {
-			parsingWorkshopItemsInstalled = true
+		line = strings.TrimSpace(line)
+		if !inInstalled {
+			inInstalled = line == `"WorkshopItemsInstalled"`
 			continue
 		}
-
-		if strings.Contains(line, "{") && parsingWorkshopItemsInstalled {
-			continue
-		}
-
-		if strings.Contains(line, "}") {
-			continue
-		}
-
-		if parsingWorkshopItemsInstalled {
-			replace := strings.Replace(line, "\t\t", "", -1)
-			replace = strings.Replace(replace, "\"", "", -1)
-			if _, err := strconv.Atoi(replace); err == nil {
-				// This line contains the Workshop Item ID
+		switch line {
+		case "{":
+			depth++
+		case "}":
+			depth--
+			if depth == 0 {
+				return items, nil
+			}
+			if depth == 1 && id != "" {
+				items[id] = item
+				id = ""
+			}
+		default:
+			if depth == 1 {
+				id = strings.Trim(line, `"`)
+				if !workshopIDPattern.MatchString(id) {
+					id = ""
+				}
+				item = WorkshopItem{}
+			} else if depth == 2 && id != "" {
 				fields := strings.Fields(line)
-				value := strings.Replace(fields[0], "\"", "", -1)
-				currentItemID = value
-			} else {
-				// This line contains the Workshop Item details
-				fields := strings.Fields(line)
-				if len(fields) == 2 {
-					key := strings.Replace(fields[0], "\"", "", -1)
-					value := strings.Replace(fields[1], "\"", "", -1)
-					// Remove double quotes from keys
-					key = strings.ReplaceAll(key, "\"", "")
-					switch key {
-					case "timeupdated":
-						currentItem.TimeUpdated, _ = strconv.ParseInt(value, 10, 64)
-					case "manifest":
-						currentItem.Manifest = strings.ReplaceAll(value, "\"", "")
-					case "ugchandle":
-						currentItem.Ugchandle = strings.ReplaceAll(value, "\"", "")
-					}
+				if len(fields) != 2 {
+					continue
+				}
+				value := strings.Trim(fields[1], `"`)
+				switch strings.Trim(fields[0], `"`) {
+				case "timeupdated":
+					item.TimeUpdated, _ = strconv.ParseInt(value, 10, 64)
+				case "manifest":
+					item.Manifest = value
+				case "ugchandle":
+					item.Ugchandle = value
 				}
 			}
-
-			if currentItemID != "" && currentItem.TimeUpdated != 0 {
-				workshopItems[currentItemID] = currentItem
-				currentItemID = ""
-				currentItem = WorkshopItem{}
-			}
 		}
 	}
-
-	return workshopItems
+	return items, nil
 }
 
 // getModInfoConfig 获取mod配置信息
@@ -880,22 +907,15 @@ func (s *ModService) getV1ModInfoConfig(clusterName, lang, modid, fileUrl string
 
 // getDstUcgsModsInstalledPath 获取饥荒本身modid的位置
 func (s *ModService) getDstUcgsModsInstalledPath(clusterName, modid string) (string, bool) {
-	config, _ := s.dstConfig.GetDstConfig(clusterName)
-	var masterModFilePath, caveModFilePath string
-
-	if config.Ugc_directory != "" {
-		masterModFilePath = filepath.Join(s.pathResolver.GetUgcModPath(clusterName), "content", "322330", modid)
-		caveModFilePath = filepath.Join(s.pathResolver.GetUgcModPath(clusterName), "content", "322330", modid)
-	} else {
-		masterModFilePath = filepath.Join(config.Force_install_dir, "ugc_mods", clusterName, "Master", "content", "322330", modid)
-		caveModFilePath = filepath.Join(config.Force_install_dir, "ugc_mods", clusterName, "Caves", "content", "322330", modid)
-	}
-
-	if fileUtils.Exists(masterModFilePath) {
-		return masterModFilePath, true
-	}
-	if fileUtils.Exists(caveModFilePath) {
-		return caveModFilePath, true
+	for _, level := range []string{"Master", "Caves"} {
+		root, err := s.pathResolver.UgcWorkshopRoot(clusterName, level)
+		if err != nil {
+			return "", false
+		}
+		dir := filepath.Join(root, "content", "322330", modid)
+		if fileUtils.Exists(dir) {
+			return dir, true
+		}
 	}
 	return "", false
 }

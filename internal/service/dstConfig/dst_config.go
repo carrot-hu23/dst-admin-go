@@ -23,6 +23,14 @@ type DstConfig struct {
 	FlPatchSupported bool `json:"fl_patch_supported"`
 }
 
+// InstallDir 返回启动游戏和查找默认 UGC 缓存使用的安装目录。
+func (c DstConfig) InstallDir() string {
+	if c.Beta == 1 && c.Force_install_dir != "" {
+		return c.Force_install_dir + "-beta"
+	}
+	return c.Force_install_dir
+}
+
 type Config interface {
 	GetDstConfig(clusterName string) (DstConfig, error)
 	SaveDstConfig(clusterName string, config DstConfig) error
