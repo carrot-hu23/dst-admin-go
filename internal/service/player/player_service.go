@@ -27,9 +27,22 @@ type PlayerInfo struct {
 	LevelName string `json:"levelName"`
 }
 
+type playerListKey struct {
+	cluster    string
+	generation uint64
+}
+
+type playerListCall struct {
+	done    chan struct{}
+	players []PlayerInfo
+	err     error
+}
+
 type PlayerService struct {
-	archive  *archive.PathResolver
-	sequence atomic.Uint64
+	archive         *archive.PathResolver
+	sequence        atomic.Uint64
+	allListMu       sync.Mutex
+	allListInFlight map[playerListKey]*playerListCall
 }
 
 func NewPlayerService(paths *archive.PathResolver) *PlayerService {
@@ -141,6 +154,59 @@ func (p *PlayerService) readReplies(ctx context.Context, cluster, level string, 
 // Query each running shard's AllPlayers so every action can target the
 // owning world. The master client table has no stable shard-local index.
 func (p *PlayerService) GetPlayerAllList(ctx context.Context, cluster string, process game.Process) ([]PlayerInfo, error) {
+	return p.mergePlayerAllList(ctx, cluster, func(ctx context.Context) ([]PlayerInfo, error) {
+		return p.loadPlayerAllList(ctx, cluster, process)
+	})
+}
+
+func (p *PlayerService) mergePlayerAllList(ctx context.Context, cluster string, load func(context.Context) ([]PlayerInfo, error)) ([]PlayerInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := playerListKey{cluster: cluster, generation: p.archive.ArchiveGeneration()}
+	p.allListMu.Lock()
+	call, waiting := p.allListInFlight[key]
+	if !waiting {
+		if p.allListInFlight == nil {
+			p.allListInFlight = make(map[playerListKey]*playerListCall)
+		}
+		call = &playerListCall{done: make(chan struct{}), err: errors.New("玩家列表查询异常终止")}
+		p.allListInFlight[key] = call
+	}
+	p.allListMu.Unlock()
+
+	if waiting {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-call.done:
+		}
+	} else {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					call.err = fmt.Errorf("玩家列表查询异常: %v", r)
+				}
+				p.allListMu.Lock()
+				delete(p.allListInFlight, key)
+				close(call.done)
+				p.allListMu.Unlock()
+			}()
+			call.players, call.err = load(ctx)
+		}()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var players []PlayerInfo
+	if call.players != nil {
+		players = make([]PlayerInfo, len(call.players))
+		copy(players, call.players)
+	}
+	return players, call.err
+}
+
+func (p *PlayerService) loadPlayerAllList(ctx context.Context, cluster string, process game.Process) ([]PlayerInfo, error) {
 	var worlds []string
 	if runtime.GOOS == "linux" {
 		active, err := game.LinuxWorldProcesses(cluster)

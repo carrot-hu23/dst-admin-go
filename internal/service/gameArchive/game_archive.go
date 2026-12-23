@@ -187,7 +187,7 @@ func (d *GameArchive) GetGameArchive(clusterName string) GameArchiveInfo {
 			}
 		}()
 		localVersion, _ := d.archive.GetLocalDstVersion(clusterName)
-		version, _ := d.archive.GetLastDstVersion()
+		version := d.archive.CachedLastDstVersion()
 
 		gameArchie.Version = localVersion
 		gameArchie.LastVersion = version
