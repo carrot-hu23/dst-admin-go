@@ -5,6 +5,7 @@ import (
 	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/service/dstConfig"
 	"io/ioutil"
+	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -27,11 +28,11 @@ func EscapePath(path string) string {
 func WorkshopIds(content string) []string {
 	var workshopIds []string
 
-	re := regexp.MustCompile("\"workshop-\\w[-\\w+]*\"")
+	re := regexp.MustCompile(`["']workshop-\w[-\w+]*["']`)
 	workshops := re.FindAllString(content, -1)
 
 	for _, workshop := range workshops {
-		workshop = strings.Replace(workshop, "\"", "", -1)
+		workshop = workshop[1 : len(workshop)-1]
 		split := strings.Split(workshop, "-")
 		workshopId := strings.TrimSpace(split[1])
 		workshopIds = append(workshopIds, workshopId)
@@ -40,32 +41,41 @@ func WorkshopIds(content string) []string {
 }
 
 func DedicatedServerModsSetup(dstConfig dstConfig.DstConfig, modConfig string) error {
+	return prepareMods(dstConfig, modConfig, fileUtils.WriteAtomic)
+}
+func StageModsSetup(batch *fileUtils.Batch, dstConfig dstConfig.DstConfig, modConfig string) error {
+	return prepareMods(dstConfig, modConfig, batch.Stage)
+}
+func prepareMods(dstConfig dstConfig.DstConfig, modConfig string, write func(string, []byte) error) error {
 	if modConfig != "" {
-		var serverModSetup []string
-		workshopIds := WorkshopIds(modConfig)
-		for _, workshopId := range workshopIds {
-			serverModSetup = append(serverModSetup, "ServerModSetup(\""+workshopId+"\")")
-		}
 		modSetupPath := GetModSetup2(dstConfig)
 		mods, err := fileUtils.ReadLnFile(modSetupPath)
-		if err != nil {
+		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		var newServerModSetup []string
-		for i := range serverModSetup {
-			var notFind = true
-			for j := range mods {
-				if serverModSetup[i] == mods[j] {
-					notFind = false
-					break
-				}
-			}
-			if notFind {
-				newServerModSetup = append(newServerModSetup, serverModSetup[i])
+		seen := make(map[string]bool)
+		for _, line := range mods {
+			seen[line] = true
+		}
+		for _, id := range WorkshopIds(modConfig) {
+			line := "ServerModSetup(\"" + id + "\")"
+			if !seen[line] {
+				newServerModSetup = append(newServerModSetup, line)
+				seen[line] = true
 			}
 		}
+		if len(newServerModSetup) == 0 {
+			return nil
+		}
+		if dstConfig.InstallDir() == "" {
+			return os.ErrNotExist
+		}
+		if err := os.MkdirAll(filepath.Dir(modSetupPath), 0755); err != nil {
+			return err
+		}
 		newServerModSetup = append(newServerModSetup, mods...)
-		err = fileUtils.WriterLnFile(modSetupPath, newServerModSetup)
+		err = write(modSetupPath, []byte(strings.Join(newServerModSetup, "\n")+"\n"))
 		if err != nil {
 			return err
 		}
@@ -74,7 +84,7 @@ func DedicatedServerModsSetup(dstConfig dstConfig.DstConfig, modConfig string) e
 }
 
 func GetModSetup2(dstConfig dstConfig.DstConfig) string {
-	return filepath.Join(dstConfig.Force_install_dir, "mods", "dedicated_server_mods_setup.lua")
+	return filepath.Join(dstConfig.InstallDir(), "mods", "dedicated_server_mods_setup.lua")
 }
 
 func ParseTemplate(templatePath string, data interface{}) string {

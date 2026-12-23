@@ -8,7 +8,7 @@ import (
 	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/flpatch"
 	"dst-admin-go/internal/service/gameConfig"
-	"dst-admin-go/internal/service/level"
+	"dst-admin-go/internal/service/levelConfig"
 	"fmt"
 	"io/ioutil"
 	"net"
@@ -26,15 +26,13 @@ import (
 
 type GameArchive struct {
 	gameConfig *gameConfig.GameConfig
-	level      *level.LevelService
 	archive    *archive.PathResolver
 	patch      *flpatch.Service
 }
 
-func NewGameArchive(gameConfig *gameConfig.GameConfig, level *level.LevelService, archive *archive.PathResolver, patch *flpatch.Service) *GameArchive {
+func NewGameArchive(gameConfig *gameConfig.GameConfig, archive *archive.PathResolver, patch *flpatch.Service) *GameArchive {
 	return &GameArchive{
 		gameConfig: gameConfig,
-		level:      level,
 		archive:    archive,
 		patch:      patch,
 	}
@@ -104,21 +102,18 @@ type Meta struct {
 func (d *GameArchive) GetGameArchive(clusterName string) GameArchiveInfo {
 
 	var wg sync.WaitGroup
-	wg.Add(5)
+	wg.Add(4)
 
 	gameArchie := GameArchiveInfo{}
 	basePath := d.archive.ClusterPath(clusterName)
 
-	// 获取基础信息
-	go func() {
-		clusterIni, _ := d.gameConfig.GetClusterIni(clusterName)
-		gameArchie.ClusterName = clusterIni.ClusterName
-		gameArchie.ClusterDescription = clusterIni.ClusterDescription
-		gameArchie.ClusterPassword = clusterIni.ClusterPassword
-		gameArchie.GameMod = clusterIni.GameMode
-		gameArchie.MaxPlayers = int(clusterIni.MaxPlayers)
-		wg.Done()
-	}()
+	// Use the same cluster.ini for the room summary and direct connection.
+	clusterIni, clusterErr := d.gameConfig.GetClusterIni(clusterName)
+	gameArchie.ClusterName = clusterIni.ClusterName
+	gameArchie.ClusterDescription = clusterIni.ClusterDescription
+	gameArchie.ClusterPassword = clusterIni.ClusterPassword
+	gameArchie.GameMod = clusterIni.GameMode
+	gameArchie.MaxPlayers = int(clusterIni.MaxPlayers)
 
 	// 获取mod数量
 	go func() {
@@ -149,9 +144,14 @@ func (d *GameArchive) GetGameArchive(clusterName string) GameArchiveInfo {
 
 			}
 		}()
-		clusterIni, _ := d.gameConfig.GetClusterIni(clusterName)
+		if clusterErr != nil {
+			return
+		}
 		password := clusterIni.ClusterPassword
-		serverIni := d.level.GetServerIni(path.Join(basePath, "Master", "server.ini"), true)
+		serverIni, err := levelConfig.ReadServerIni(path.Join(basePath, "Master", "server.ini"), true)
+		if err != nil {
+			return
+		}
 		wanip := d.patch.DirectConnectHost(clusterName)
 		if wanip == "" {
 			wanip = strings.TrimSpace(config.Cfg.WanIP)

@@ -13,14 +13,16 @@ import (
 )
 
 type DstConfigHandler struct {
-	dstConfig dstConfig.Config
-	archive   *archive.PathResolver
+	dstConfig           dstConfig.Config
+	archive             *archive.PathResolver
+	rescheduleSnapshots func()
 }
 
-func NewDstConfigHandler(dstConfig dstConfig.Config, archive *archive.PathResolver) *DstConfigHandler {
+func NewDstConfigHandler(dstConfig dstConfig.Config, archive *archive.PathResolver, rescheduleSnapshots func()) *DstConfigHandler {
 	return &DstConfigHandler{
-		dstConfig: dstConfig,
-		archive:   archive,
+		dstConfig:           dstConfig,
+		archive:             archive,
+		rescheduleSnapshots: rescheduleSnapshots,
 	}
 }
 
@@ -77,7 +79,32 @@ func (h *DstConfigHandler) SaveDstConfig(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, response.Response{Code: 400, Msg: "性能补丁启动模式仅支持 Linux x86-64"})
 		return
 	}
-	err := h.dstConfig.SaveDstConfig(context.GetClusterName(ctx), config)
+	if err := h.archive.LockEdit(); err != nil {
+		response.FailWithMessage(err.Error(), ctx)
+		return
+	}
+	defer h.archive.ArchiveMu.Unlock()
+	cluster := context.GetClusterName(ctx)
+	current, err := h.dstConfig.GetDstConfig(cluster)
+	if err != nil {
+		response.FailWithMessage(err.Error(), ctx)
+		return
+	}
+	if original := context.GetDstConfig(ctx); original != nil && *original != current {
+		response.FailWithMessage("服务器配置已变更，请刷新后重试", ctx)
+		return
+	}
+	if config.Cluster == "" {
+		config.Cluster = current.Cluster
+	}
+	switched := config.Cluster != current.Cluster || config.Persistent_storage_root != current.Persistent_storage_root || config.Conf_dir != current.Conf_dir
+	committed := false
+	if switched {
+		// Invalidate queued edits that would otherwise resolve against a new archive.
+		finish := h.archive.BeginReplacement()
+		defer func() { finish(committed) }()
+	}
+	err = h.dstConfig.SaveDstConfig(cluster, config)
 	if err != nil {
 		ctx.JSON(http.StatusOK, response.Response{
 			Code: 500,
@@ -86,8 +113,14 @@ func (h *DstConfigHandler) SaveDstConfig(ctx *gin.Context) {
 		})
 		return
 	}
+	committed = true
+	if switched || config.Backup != "" && config.Backup != current.Backup {
+		h.rescheduleSnapshots()
+	}
 	clusterPath := h.archive.ClusterPath(config.Cluster)
-	collect.Collector.ReCollect(clusterPath, config.Cluster)
+	if collect.Collector != nil {
+		collect.Collector.ReCollect(clusterPath, config.Cluster)
+	}
 	ctx.JSON(http.StatusOK, response.Response{
 		Code: 200,
 		Msg:  "DstConfig saved successfully",

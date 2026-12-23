@@ -3,8 +3,8 @@ package game
 import (
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/levelConfig"
+	"errors"
 	"fmt"
-	"log"
 	"sync"
 )
 
@@ -34,75 +34,54 @@ func (p *WindowProcess) Start(clusterName, levelName string) error {
 	if dstConfig.PerformancePatchEnabled(config.Bin) {
 		return fmt.Errorf("性能补丁仅支持 Linux x86-64")
 	}
-	go func() {
-		p.cli.StartLevel(clusterName, levelName, config.Bin, config.Steamcmd, config.InstallDir(), config.Ugc_directory, config.Persistent_storage_root, config.Conf_dir)
-	}()
-
-	return err
+	return p.cli.StartLevel(clusterName, levelName, config.Bin, config.Steamcmd, config.InstallDir(), config.Ugc_directory, config.Persistent_storage_root, config.Conf_dir)
 }
 
 func (p *WindowProcess) Stop(clusterName, levelName string) error {
-	p.cli.StopLevel(clusterName, levelName)
-	return nil
+	return p.cli.StopLevel(clusterName, levelName)
 }
 
 func (p *WindowProcess) StartAll(clusterName string) error {
-
-	err := p.StopAll(clusterName)
-	if err != nil {
+	if err := p.StopAll(clusterName); err != nil {
 		return err
 	}
-	config, err := p.levelConfigUtils.GetLevelConfig(clusterName)
-	if err != nil {
-		log.Panicln(err)
-	}
-	var wg sync.WaitGroup
-	wg.Add(len(config.LevelList))
-	for i := range config.LevelList {
-		go func(i int) {
-			defer func() {
-				wg.Done()
-				if r := recover(); r != nil {
-					log.Println(r)
-				}
-			}()
-			levelName := config.LevelList[i].File
-			err := p.Start(clusterName, levelName)
-			if err != nil {
-				log.Println(err)
-				return
-			}
-		}(i)
-	}
-	wg.Wait()
-	return nil
+	return p.eachLevel(clusterName, true)
 }
 
 func (p *WindowProcess) StopAll(clusterName string) error {
+	return p.eachLevel(clusterName, false)
+}
 
-	config, err := p.levelConfigUtils.GetLevelConfig(clusterName)
-	if err != nil {
-		log.Panicln(err)
+func (p *WindowProcess) eachLevel(cluster string, start bool) error {
+	action := p.Stop
+	if start {
+		action = p.Start
 	}
+	config, err := p.levelConfigUtils.GetLevelConfig(cluster)
+	if err != nil {
+		return err
+	}
+	failures := make([]error, len(config.LevelList))
 	var wg sync.WaitGroup
-	wg.Add(len(config.LevelList))
-	for i := range config.LevelList {
-		go func(i int) {
+	for i, level := range config.LevelList {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			defer func() {
-				wg.Done()
 				if r := recover(); r != nil {
-					log.Println(r)
+					failures[i] = fmt.Errorf("%s: %v", level.File, r)
 				}
 			}()
-			levelName := config.LevelList[i].File
-			err := p.Stop(clusterName, levelName)
-			if err != nil {
-				return
+			if err := action(cluster, level.File); err != nil {
+				failures[i] = fmt.Errorf("%s: %w", level.File, err)
 			}
-		}(i)
+		}()
 	}
 	wg.Wait()
-	return nil
+	if start {
+		return startAllResult(config.LevelList, failures)
+	}
+	return errors.Join(failures...)
 }
 
 func (p *WindowProcess) Status(clusterName, levelName string) (bool, error) {
@@ -110,8 +89,7 @@ func (p *WindowProcess) Status(clusterName, levelName string) (bool, error) {
 }
 
 func (p *WindowProcess) Command(clusterName, levelName, command string) error {
-	p.cli.Send(clusterName, levelName, command)
-	return nil
+	return p.cli.Send(clusterName, levelName, command)
 }
 
 func (p *WindowProcess) PsAuxSpecified(clusterName, levelName string) DstPsAux {

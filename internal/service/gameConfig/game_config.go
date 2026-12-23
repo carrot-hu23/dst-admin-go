@@ -1,12 +1,14 @@
 package gameConfig
 
 import (
-	"dst-admin-go/internal/pkg/utils/collectionUtils"
 	"dst-admin-go/internal/pkg/utils/dstUtils"
 	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/levelConfig"
+	"errors"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/go-ini/ini"
@@ -73,8 +75,9 @@ type ServerIni struct {
 }
 
 type ClusterIniConfig struct {
-	ClusterIni *ClusterIni `json:"cluster"`
-	Token      string      `json:"token"`
+	ArchiveGeneration uint64      `json:"archiveGeneration"`
+	ClusterIni        *ClusterIni `json:"cluster"`
+	Token             string      `json:"token"`
 }
 type GameConfig struct {
 	archive          *archive.PathResolver
@@ -89,7 +92,12 @@ func NewGameConfig(archive *archive.PathResolver, levelConfigUtils *levelConfig.
 }
 
 func (p *GameConfig) GetClusterIniConfig(clusterName string) (ClusterIniConfig, error) {
-	clusterIni, err := p.GetClusterIni(clusterName)
+	p.archive.ArchiveMu.Lock()
+	defer p.archive.ArchiveMu.Unlock()
+	if err := p.archive.CheckCluster(clusterName); err != nil {
+		return ClusterIniConfig{}, err
+	}
+	clusterIni, err := p.getClusterIniLocked(clusterName)
 	if err != nil {
 		return ClusterIniConfig{}, err
 	}
@@ -98,34 +106,54 @@ func (p *GameConfig) GetClusterIniConfig(clusterName string) (ClusterIniConfig, 
 		return ClusterIniConfig{}, err
 	}
 	return ClusterIniConfig{
-		ClusterIni: &clusterIni,
-		Token:      clusterToken,
+		ArchiveGeneration: p.archive.ArchiveGeneration(),
+		ClusterIni:        &clusterIni,
+		Token:             clusterToken,
 	}, nil
 }
 
 func (p *GameConfig) SaveClusterIniConfig(clusterName string, config *ClusterIniConfig) error {
-	err := p.SaveClusterIni(clusterName, config.ClusterIni)
-	if err != nil {
+	if config == nil || config.ClusterIni == nil {
+		return errors.New("缺少房间配置")
+	}
+	if err := p.archive.LockGeneration(config.ArchiveGeneration); err != nil {
 		return err
 	}
-	err = p.SaveClusterToken(clusterName, config.Token)
-	if err != nil {
+	defer p.archive.ArchiveMu.Unlock()
+	if err := p.archive.CheckCluster(clusterName); err != nil {
 		return err
 	}
-	return nil
+	var batch fileUtils.Batch
+	defer batch.Cleanup()
+	ini := dstUtils.ParseTemplate(ClusterIniTemplate, config.ClusterIni)
+	if strings.TrimSpace(ini) == "" {
+		return errors.New("房间配置模板无效")
+	}
+	if err := batch.Stage(p.archive.ClusterIniPath(clusterName), []byte(ini)); err != nil {
+		return err
+	}
+	if err := batch.Stage(p.archive.ClusterTokenPath(clusterName), []byte(config.Token)); err != nil {
+		return err
+	}
+	return batch.Commit()
 }
 
 func (p *GameConfig) GetClusterIni(clusterName string) (ClusterIni, error) {
-	// return fileUtils.ReadLnFile(p.archive.ClusterPath(clusterName))
-	// 加载 INI 文件
+	p.archive.ArchiveMu.Lock()
+	defer p.archive.ArchiveMu.Unlock()
+	return p.getClusterIniLocked(clusterName)
+}
+
+func (p *GameConfig) getClusterIniLocked(clusterName string) (ClusterIni, error) {
 	clusterIniPath := p.archive.ClusterIniPath(clusterName)
-	if !fileUtils.Exists(clusterIniPath) {
-		err := fileUtils.CreateFileIfNotExists(clusterIniPath)
-		if err != nil {
-			return ClusterIni{}, err
-		}
+	if err := fileUtils.CreateFileIfNotExists(clusterIniPath); err != nil {
+		return ClusterIni{}, err
 	}
-	cfg, err := ini.Load(clusterIniPath)
+	data, err := os.ReadFile(clusterIniPath)
+	if err != nil {
+		return ClusterIni{}, err
+	}
+	cfg, err := ini.Load(data)
 	if err != nil {
 		return ClusterIni{}, err
 	}
@@ -177,102 +205,145 @@ func (p *GameConfig) GetClusterIni(clusterName string) (ClusterIni, error) {
 	newClusterIni.SteamGroupOnly = STEAM.Key("steam_group_only").MustBool(false)
 	newClusterIni.SteamGroupAdmins = STEAM.Key("steam_group_admins").MustBool(false)
 
-	clusterIni, err := fileUtils.ReadLnFile(clusterIniPath)
-	if err != nil {
-		panic("read cluster.ini file error: " + err.Error())
-	}
-	for _, value := range clusterIni {
-		if value == "" {
+	// Room text can contain literal inline comment characters and additional '='.
+	for _, line := range strings.Split(string(data), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
 			continue
 		}
-		if strings.Contains(value, "cluster_password") {
-			split := strings.Split(value, "=")
-			if len(split) > 1 {
-				s := strings.TrimSpace(split[1])
-				newClusterIni.ClusterPassword = s
-			}
-		}
-		if strings.Contains(value, "cluster_description") {
-			split := strings.Split(value, "=")
-			if len(split) > 1 {
-				s := strings.TrimSpace(split[1])
-				newClusterIni.ClusterDescription = s
-			}
-		}
-		if strings.Contains(value, "cluster_name") {
-			split := strings.Split(value, "=")
-			if len(split) > 1 {
-				s := strings.TrimSpace(split[1])
-				newClusterIni.ClusterName = s
-			}
+		switch strings.TrimSpace(key) {
+		case "cluster_password":
+			newClusterIni.ClusterPassword = strings.TrimSpace(value)
+		case "cluster_description":
+			newClusterIni.ClusterDescription = strings.TrimSpace(value)
+		case "cluster_name":
+			newClusterIni.ClusterName = strings.TrimSpace(value)
+		case "cluster_key":
+			newClusterIni.ClusterKey = strings.TrimSpace(value)
 		}
 	}
 	return newClusterIni, nil
 }
 
 func (p *GameConfig) SaveClusterIni(clusterName string, clusterIni *ClusterIni) error {
+	if err := p.archive.LockEdit(); err != nil {
+		return err
+	}
+	defer p.archive.ArchiveMu.Unlock()
 	clusterIniPath := p.archive.ClusterIniPath(clusterName)
-	err := fileUtils.WriterTXT(clusterIniPath, dstUtils.ParseTemplate(ClusterIniTemplate, clusterIni))
+	err := fileUtils.WriteAtomic(clusterIniPath, []byte(dstUtils.ParseTemplate(ClusterIniTemplate, clusterIni)))
 	return err
 }
 
 func (p *GameConfig) GetClusterToken(clusterName string) (string, error) {
-	return fileUtils.ReadFile(p.archive.ClusterTokenPath(clusterName))
+	data, err := os.ReadFile(p.archive.ClusterTokenPath(clusterName))
+	if os.IsNotExist(err) {
+		// A new room has no token until the first successful form submission.
+		return "", nil
+	}
+	return string(data), err
 }
 
 func (p *GameConfig) SaveClusterToken(clusterName string, token string) error {
-	return fileUtils.WriterTXT(p.archive.ClusterTokenPath(clusterName), token)
+	if err := p.archive.LockEdit(); err != nil {
+		return err
+	}
+	defer p.archive.ArchiveMu.Unlock()
+	return fileUtils.WriteAtomic(p.archive.ClusterTokenPath(clusterName), []byte(token))
 }
 
-func (p *GameConfig) GetAdminList(clusterName string) ([]string, error) {
-	return fileUtils.ReadLnFile(p.archive.AdminlistPath(clusterName))
+func readNames(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	names := []string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names, nil
 }
 
-func (p *GameConfig) GetBlackList(clusterName string) ([]string, error) {
-	return fileUtils.ReadLnFile(p.archive.BlacklistPath(clusterName))
+func (p *GameConfig) GetAdminList(cluster string) ([]string, error) {
+	return readNames(p.archive.AdminlistPath(cluster))
+}
+func (p *GameConfig) GetBlackList(cluster string) ([]string, error) {
+	return readNames(p.archive.BlacklistPath(cluster))
+}
+func (p *GameConfig) GetWhithList(cluster string) ([]string, error) {
+	return readNames(p.archive.WhitelistPath(cluster))
 }
 
-func (p *GameConfig) GetWhithList(clusterName string) ([]string, error) {
-	return fileUtils.ReadLnFile(p.archive.WhitelistPath(clusterName))
-}
+var ErrListChanged = errors.New("名单已被其他操作修改，请刷新后重新编辑")
 
-func (p *GameConfig) SaveAdminList(clusterName string, list []string) error {
-	path := p.archive.AdminlistPath(clusterName)
-	err := fileUtils.CreateFileIfNotExists(path)
+// The list editor replaces the full list. A ban from the player log only adds entries.
+func (p *GameConfig) writeNames(path string, list []string, method string, original []string) error {
+	if err := p.archive.LockEdit(); err != nil {
+		return err
+	}
+	defer p.archive.ArchiveMu.Unlock()
+	if list == nil || (method != "PUT" && len(list) == 0) {
+		return errors.New("缺少名单数据")
+	}
+	current, err := readNames(path)
 	if err != nil {
 		return err
 	}
-	lnFile, err := fileUtils.ReadLnFile(path)
-	set := collectionUtils.ToSet(append(lnFile, list...))
-	err = fileUtils.WriterLnFile(path, set)
-	return err
-}
-
-func (p *GameConfig) SaveBlackList(clusterName string, list []string) error {
-	path := p.archive.BlacklistPath(clusterName)
-	err := fileUtils.CreateFileIfNotExists(path)
-	if err != nil {
-		return err
+	if method == "PUT" {
+		if original == nil || !slices.Equal(current, original) {
+			return ErrListChanged
+		}
+	} else {
+		switch method {
+		case "POST":
+			list = append(current, list...)
+		case "DELETE":
+			remove := map[string]bool{}
+			for _, name := range list {
+				remove[strings.TrimSpace(name)] = true
+			}
+			list = nil
+			for _, name := range current {
+				if !remove[name] {
+					list = append(list, name)
+				}
+			}
+		default:
+			return errors.New("不支持的名单操作")
+		}
 	}
-	lnFile, err := fileUtils.ReadLnFile(path)
-	set := collectionUtils.ToSet(append(lnFile, list...))
-	err = fileUtils.WriterLnFile(path, set)
-	return err
-}
-
-func (p *GameConfig) SaveWhithList(clusterName string, list []string) error {
-	path := p.archive.WhitelistPath(clusterName)
-	err := fileUtils.CreateFileIfNotExists(path)
-	if err != nil {
-		return err
+	seen := map[string]bool{}
+	var out strings.Builder
+	for _, raw := range list {
+		name := strings.TrimSpace(raw)
+		if name == "" || strings.ContainsAny(name, "\r\n") {
+			return errors.New("无效的玩家 ID")
+		}
+		if !seen[name] {
+			seen[name] = true
+			out.WriteString(name)
+			out.WriteByte('\n')
+		}
 	}
-	lnFile, err := fileUtils.ReadLnFile(path)
-	set := collectionUtils.ToSet(append(lnFile, list...))
-	err = fileUtils.WriterLnFile(path, set)
-	return err
+	return fileUtils.WriteAtomic(path, []byte(out.String()))
+}
+func (p *GameConfig) SaveAdminList(cluster string, list []string, method string, original []string) error {
+	return p.writeNames(p.archive.AdminlistPath(cluster), list, method, original)
+}
+func (p *GameConfig) SaveBlackList(cluster string, list []string, method string, original []string) error {
+	return p.writeNames(p.archive.BlacklistPath(cluster), list, method, original)
+}
+func (p *GameConfig) SaveWhithList(cluster string, list []string, method string, original []string) error {
+	return p.writeNames(p.archive.WhitelistPath(cluster), list, method, original)
 }
 
 type HomeConfigVO struct {
+	ArchiveGeneration  uint64 `json:"archiveGeneration"`
 	ClusterIntention   string `json:"clusterIntention"`
 	ClusterName        string `json:"clusterName"`
 	ClusterDescription string `json:"clusterDescription"`
@@ -291,11 +362,16 @@ type HomeConfigVO struct {
 }
 
 func (p *GameConfig) GetHomeConfig(clusterName string) (HomeConfigVO, error) {
+	p.archive.ArchiveMu.Lock()
+	defer p.archive.ArchiveMu.Unlock()
+	if err := p.archive.CheckCluster(clusterName); err != nil {
+		return HomeConfigVO{}, err
+	}
 	clusterToken, err := p.GetClusterToken(clusterName)
 	if err != nil {
 		return HomeConfigVO{}, err
 	}
-	clusterIni, err := p.GetClusterIni(clusterName)
+	clusterIni, err := p.getClusterIniLocked(clusterName)
 	if err != nil {
 		return HomeConfigVO{}, err
 	}
@@ -313,6 +389,7 @@ func (p *GameConfig) GetHomeConfig(clusterName string) (HomeConfigVO, error) {
 	}
 
 	homeConfigVo := HomeConfigVO{
+		ArchiveGeneration:  p.archive.ArchiveGeneration(),
 		ClusterIntention:   clusterIni.ClusterIntention,
 		ClusterName:        clusterIni.ClusterName,
 		ClusterDescription: clusterIni.ClusterDescription,
@@ -331,19 +408,37 @@ func (p *GameConfig) GetHomeConfig(clusterName string) (HomeConfigVO, error) {
 	return homeConfigVo, nil
 }
 
-func (p *GameConfig) SaveConfig(clusterName string, homeConfig HomeConfigVO) {
+func (p *GameConfig) SaveConfig(clusterName string, homeConfig HomeConfigVO) error {
+	if err := p.archive.LockGeneration(homeConfig.ArchiveGeneration); err != nil {
+		return err
+	}
+	defer p.archive.ArchiveMu.Unlock()
+	if err := p.archive.CheckCluster(clusterName); err != nil {
+		return err
+	}
 	modConfig := homeConfig.ModData
 	if modConfig != "" {
-		config, _ := p.levelConfigUtils.GetLevelConfig(clusterName)
+		config, err := p.levelConfigUtils.GetLevelConfig(clusterName)
+		if err != nil {
+			return err
+		}
+		var batch fileUtils.Batch
+		defer batch.Cleanup()
 		for i := range config.LevelList {
 			clusterPath := p.archive.ClusterPath(clusterName)
-			fileUtils.WriterTXT(filepath.Join(clusterPath, config.LevelList[i].File, "modoverrides.lua"), modConfig)
+			if err := batch.Stage(filepath.Join(clusterPath, config.LevelList[i].File, "modoverrides.lua"), []byte(modConfig)); err != nil {
+				return err
+			}
 		}
 		var serverModSetup = ""
 		workshopIds := dstUtils.WorkshopIds(modConfig)
 		for _, workshopId := range workshopIds {
 			serverModSetup += "ServerModSetup(\"" + workshopId + "\")\n"
 		}
-		fileUtils.WriterTXT(p.archive.GetModSetup(clusterName), serverModSetup)
+		if err := batch.Stage(p.archive.GetModSetup(clusterName), []byte(serverModSetup)); err != nil {
+			return err
+		}
+		return batch.Commit()
 	}
+	return nil
 }

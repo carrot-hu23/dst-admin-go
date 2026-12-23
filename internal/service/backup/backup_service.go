@@ -1,34 +1,34 @@
 package backup
 
 import (
-	archivezip "archive/zip"
-	"dst-admin-go/internal/database"
-	"dst-admin-go/internal/model"
-	"dst-admin-go/internal/pkg/context"
-	"dst-admin-go/internal/pkg/response"
-	"dst-admin-go/internal/pkg/utils/dstUtils"
-	"dst-admin-go/internal/pkg/utils/fileUtils"
-	"dst-admin-go/internal/pkg/utils/shellUtils"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
 	"dst-admin-go/internal/pkg/utils/zip"
 	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/game"
-	"io/ioutil"
-	"log"
-	"mime"
-	"net/http"
-	"os"
-	"path/filepath"
-	"strings"
-	"time"
+)
 
-	"github.com/gin-gonic/gin"
+var (
+	ErrInvalid  = errors.New("备份参数无效")
+	ErrConflict = errors.New("无法执行备份操作")
 )
 
 type BackupService struct {
-	archive     *archive.PathResolver
-	dstConfig   dstConfig.Config
-	gameProcess game.Process
+	archive      *archive.PathResolver
+	dstConfig    dstConfig.Config
+	gameProcess  game.Process
+	settingsMu   sync.Mutex
+	changed      chan struct{}
+	scheduleOnce sync.Once
 }
 
 type BackupInfo struct {
@@ -38,424 +38,206 @@ type BackupInfo struct {
 	Time       int64     `json:"time"`
 }
 
-type BackupSnapshot struct {
-	Enable       int `json:"enable"`
-	Interval     int `json:"interval"`
-	MaxSnapshots int `json:"maxSnapshots"`
-	IsCSave      int `json:"isCSave"`
-}
-
 func NewBackupService(archive *archive.PathResolver, dstConfig dstConfig.Config, gameProcess game.Process) *BackupService {
-	return &BackupService{
-		archive:     archive,
-		dstConfig:   dstConfig,
-		gameProcess: gameProcess,
-	}
+	return &BackupService{archive: archive, dstConfig: dstConfig, gameProcess: gameProcess, changed: make(chan struct{}, 1)}
 }
 
-func (b *BackupService) GetBackupList(clusterName string) []BackupInfo {
-	config, err := b.dstConfig.GetDstConfig(clusterName)
-	if err != nil {
-		log.Println("failed to get dst config:", err)
-		return []BackupInfo{}
-	}
-	backupPath := config.Backup
-	var backupList []BackupInfo
+// WithArchiveLock serializes operations on the live archive. Callbacks must not re-enter the lock.
+func (b *BackupService) WithArchiveLock(fn func() error) error {
+	b.archive.ArchiveMu.Lock()
+	defer b.archive.ArchiveMu.Unlock()
+	return fn()
+}
 
-	if !fileUtils.Exists(backupPath) {
-		return backupList
-	}
-	//获取文件或目录相关信息
-	fileInfoList, err := ioutil.ReadDir(backupPath)
-	if err != nil {
-		log.Panicln(err)
-	}
+func validName(name string) bool {
+	return strings.TrimSpace(name) != "" && name != "." && filepath.IsLocal(name) && !strings.ContainsAny(name, "/\\:") && strings.IndexFunc(name, unicode.IsControl) < 0
+}
 
-	for _, file := range fileInfoList {
-		if file.IsDir() {
-			continue
+func isZipBackupName(name string) bool {
+	return validName(name) && strings.EqualFold(filepath.Ext(name), ".zip") && strings.TrimSpace(name[:len(name)-4]) != ""
+}
+
+func (b *BackupService) config(cluster string) (dstConfig.DstConfig, error) {
+	cfg, err := b.dstConfig.GetDstConfig(cluster)
+	if err != nil {
+		return cfg, err
+	}
+	if !validName(cfg.Cluster) || strings.TrimSpace(cfg.Backup) == "" || cluster != "" && cfg.Cluster != cluster {
+		return cfg, fmt.Errorf("%w: 请检查当前集群及备份目录配置", ErrConflict)
+	}
+	return cfg, nil
+}
+
+// PathResolver currently panics on a config read error. Cron callers have no
+// HTTP recovery middleware, so translate that failure at the resolver boundary.
+func (b *BackupService) clusterPath(cluster string) (path string, err error) {
+	defer func() {
+		if failure := recover(); failure != nil {
+			err = fmt.Errorf("读取集群路径失败: %v", failure)
 		}
-		if isZipBackupName(file.Name()) {
-			backup := BackupInfo{
-				FileName:   file.Name(),
-				FileSize:   file.Size(),
-				CreateTime: file.ModTime(),
-				Time:       file.ModTime().Unix(),
-			}
-			backupList = append(backupList, backup)
-		}
-	}
-
-	return backupList
-
+	}()
+	return b.archive.ClusterPath(cluster), nil
 }
 
-func (b *BackupService) RenameBackup(ctx *gin.Context, fileName, newName string) {
-	clusterName := context.GetClusterName(ctx)
-	config, err := b.dstConfig.GetDstConfig(clusterName)
+func backupFile(dir, name string) (string, error) {
+	if !isZipBackupName(name) {
+		return "", fmt.Errorf("%w: 请指定 ZIP 文件名", ErrInvalid)
+	}
+	path := filepath.Join(dir, name)
+	info, err := os.Lstat(path)
 	if err != nil {
-		log.Println("failed to get dst config:", err)
-		return
-	}
-	backupPath := config.Backup
-	err = fileUtils.Rename(filepath.Join(backupPath, fileName), filepath.Join(backupPath, newName))
-	if err != nil {
-		return
-	}
-}
-
-func (b *BackupService) DeleteBackup(ctx *gin.Context, fileNames []string) {
-
-	clusterName := context.GetClusterName(ctx)
-	config, err := b.dstConfig.GetDstConfig(clusterName)
-	if err != nil {
-		log.Println("failed to get dst config:", err)
-		return
-	}
-	backupPath := config.Backup
-	for _, fileName := range fileNames {
-		filePath := filepath.Join(backupPath, fileName)
-		if !fileUtils.Exists(filePath) {
-			continue
-		}
-		err := fileUtils.DeleteFile(filePath)
-		if err != nil {
-			return
-		}
-	}
-
-}
-
-func (b *BackupService) RestoreBackup(ctx *gin.Context, backupName string) {
-
-	clusterName := context.GetClusterName(ctx)
-	config, err := b.dstConfig.GetDstConfig(clusterName)
-	if err != nil {
-		log.Println("failed to get dst config:", err)
-		return
-	}
-
-	filePath := filepath.Join(config.Backup, backupName)
-	clusterPath := filepath.Join(b.archive.ClusterPath(clusterName))
-	err = fileUtils.DeleteDir(clusterPath)
-	if err != nil {
-		log.Panicln("删除失败,", clusterPath, err)
-	}
-	log.Println("正在恢复存档", filePath, filepath.Join(b.archive.KleiBasePath(clusterName)))
-
-	// err = zip.Unzip2(filePath, filepath.Join(constant.HOME_PATH, ".klei/DoNotStarveTogether"), cluster.ClusterName)
-	err = zip.Unzip3(filePath, clusterPath)
-	if err != nil {
-		log.Panicln("解压失败,", filePath, clusterPath, err)
-	}
-	// 安装mod
-	modoverride, err := fileUtils.ReadFile(b.archive.ModoverridesPath(clusterName, "Master"))
-	if err != nil {
-		log.Println("读取模组失败", err)
-	}
-	config, err = b.dstConfig.GetDstConfig(clusterName)
-	if err != nil {
-		log.Println(err.Error())
-	}
-	err = dstUtils.DedicatedServerModsSetup(config, modoverride)
-	if err != nil {
-		log.Println(err.Error())
-	}
-}
-
-func (b *BackupService) CreateBackup(clusterName, backupName string) {
-
-	config, err := b.dstConfig.GetDstConfig(clusterName)
-	if err != nil {
-		log.Println("failed to get dst config:", err)
-		return
-	}
-	backupPath := config.Backup
-
-	// 执行 CSave 命令
-	err = b.gameProcess.Command(clusterName, "Master", "c_save()")
-	if err != nil {
-		log.Println("CSave command error:", err)
-	}
-
-	// 等待保存完成
-	time.Sleep(2 * time.Second)
-
-	src := b.archive.ClusterPath(clusterName)
-	if !fileUtils.Exists(backupPath) {
-		log.Panicln("backup path is not exists")
-	}
-	if backupName == "" {
-		backupName = b.GenGameBackUpName(clusterName)
-	}
-	dst := filepath.Join(backupPath, backupName)
-	log.Println("src", src, dst)
-	err = zip.Zip(src, dst)
-	if err != nil {
-		log.Panicln("create backup error", err)
-	}
-	log.Println("创建备份成功")
-}
-
-func (b *BackupService) DownloadBackup(c *gin.Context) {
-	fileName := c.Query("fileName")
-	if !isZipBackupName(fileName) {
-		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
-			Code: http.StatusBadRequest,
-			Msg:  "只允许下载 .zip 格式的存档或备份文件",
-		})
-		return
-	}
-
-	clusterName := context.GetClusterName(c)
-	config, err := b.dstConfig.GetDstConfig(clusterName)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, response.Response{
-			Code: http.StatusInternalServerError,
-			Msg:  "无法读取备份目录配置",
-		})
-		return
-	}
-
-	filePath := filepath.Join(config.Backup, fileName)
-	file, err := os.Open(filePath)
-	if err != nil {
-		status := http.StatusInternalServerError
-		if os.IsNotExist(err) {
-			status = http.StatusNotFound
-		}
-		c.AbortWithStatusJSON(status, response.Response{Code: status, Msg: "无法打开备份文件"})
-		return
-	}
-	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, response.Response{
-			Code: http.StatusInternalServerError,
-			Msg:  "无法读取备份文件信息",
-		})
-		return
+		return "", err
 	}
 	if !info.Mode().IsRegular() {
-		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
-			Code: http.StatusBadRequest,
-			Msg:  "只允许下载 ZIP 文件",
-		})
-		return
+		return "", fmt.Errorf("%w: 只允许操作普通 ZIP 文件", ErrInvalid)
 	}
-	if _, err := archivezip.NewReader(file, info.Size()); err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
-			Code: http.StatusBadRequest,
-			Msg:  "备份文件不是有效的 ZIP 压缩包",
-		})
-		return
-	}
-	c.Header("Content-Type", "application/zip")
-	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": fileName}))
-	c.Header("Content-Transfer-Encoding", "binary")
-	http.ServeContent(c.Writer, c.Request, fileName, info.ModTime(), file)
+	return path, nil
 }
 
-func isZipBackupName(fileName string) bool {
-	return !strings.ContainsAny(fileName, "/\\:") && strings.EqualFold(filepath.Ext(fileName), ".zip")
+func newBackupPath(dir, name string) (string, error) {
+	if !isZipBackupName(name) {
+		return "", fmt.Errorf("%w: 请指定 ZIP 文件名", ErrInvalid)
+	}
+	path := filepath.Join(dir, name)
+	if _, err := os.Lstat(path); err == nil {
+		return "", fmt.Errorf("%w: 同名备份已存在 %s", ErrConflict, name)
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return path, nil
 }
 
-func (b *BackupService) UploadBackup(c *gin.Context) bool {
-	// 单文件
-	file, err := c.FormFile("file")
+func (b *BackupService) GetBackupList(cluster string) ([]BackupInfo, error) {
+	cfg, err := b.config(cluster)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
-			Code: http.StatusBadRequest,
-			Msg:  "请通过 file 字段上传 ZIP 存档或备份文件",
-		})
-		return false
+		return nil, err
 	}
-	if !isZipBackupName(file.Filename) {
-		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
-			Code: http.StatusBadRequest,
-			Msg:  "只允许上传 .zip 格式的存档或备份文件",
-		})
-		return false
-	}
-	upload, err := file.Open()
+	files, err := os.ReadDir(cfg.Backup)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, response.Response{
-			Code: http.StatusInternalServerError,
-			Msg:  "无法读取上传文件",
-		})
-		return false
+		return nil, err
 	}
-	defer upload.Close()
-	if _, err := archivezip.NewReader(upload, file.Size); err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, response.Response{
-			Code: http.StatusBadRequest,
-			Msg:  "上传文件不是有效的 ZIP 压缩包",
-		})
-		return false
+	list := []BackupInfo{}
+	for _, file := range files {
+		if !isZipBackupName(file.Name()) || !file.Type().IsRegular() {
+			continue
+		}
+		info, err := file.Info()
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		list = append(list, BackupInfo{FileName: info.Name(), FileSize: info.Size(), CreateTime: info.ModTime(), Time: info.ModTime().Unix()})
 	}
-
-	clusterName := context.GetClusterName(c)
-	config, err := b.dstConfig.GetDstConfig(clusterName)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, response.Response{
-			Code: http.StatusInternalServerError,
-			Msg:  "无法读取备份目录配置",
-		})
-		return false
-	}
-	dst := filepath.Join(config.Backup, file.Filename)
-
-	if fileUtils.Exists(dst) {
-		c.AbortWithStatusJSON(http.StatusConflict, response.Response{
-			Code: http.StatusConflict,
-			Msg:  "同名备份已存在",
-		})
-		return false
-	}
-
-	// 上传文件至指定的完整文件路径
-	if err := c.SaveUploadedFile(file, dst); err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, response.Response{
-			Code: http.StatusInternalServerError,
-			Msg:  "保存备份文件失败",
-		})
-		return false
-	}
-
-	return true
+	return list, nil
 }
 
-func (b *BackupService) ScheduleBackupSnapshots() {
-	log.Println("开始创建快照")
-	for {
-		db := database.Db
-		snapshot := model.BackupSnapshot{}
-		db.First(&snapshot)
-		if snapshot.Enable == 1 {
-			if snapshot.Interval == 0 {
-				snapshot.Interval = 8
-			}
-			if snapshot.MaxSnapshots == 0 {
-				snapshot.MaxSnapshots = 6
-			}
-			time.Sleep(time.Duration(snapshot.Interval) * time.Minute)
+func (b *BackupService) RenameBackup(cluster, name, newName string) error {
+	return b.WithArchiveLock(func() error {
+		cfg, err := b.config(cluster)
+		if err != nil {
+			return err
+		}
+		src, err := backupFile(cfg.Backup, name)
+		if err != nil {
+			return err
+		}
+		if name == newName {
+			return nil
+		}
+		dst, err := newBackupPath(cfg.Backup, newName)
+		if err != nil {
+			return err
+		}
+		return zip.Publish(src, dst)
+	})
+}
 
-			// 定时创建备份,每隔 x 分钟备份一次
-			// Get the first available cluster config (or "MyCluster" as default)
-			clusterName := "MyCluster"
-			config, err := b.dstConfig.GetDstConfig(clusterName)
+func (b *BackupService) DeleteBackup(cluster string, names []string) error {
+	return b.WithArchiveLock(func() error {
+		if len(names) == 0 {
+			return ErrInvalid
+		}
+		cfg, err := b.config(cluster)
+		if err != nil {
+			return err
+		}
+		paths := make([]string, 0, len(names))
+		seen := make(map[string]bool)
+		for _, name := range names {
+			path, err := backupFile(cfg.Backup, name)
 			if err != nil {
-				log.Println("failed to get dst config for snapshot:", err)
-				continue
+				return err
 			}
-			if config.Cluster != "" {
-				snapshotPrefix := "(snapshot)"
-				if snapshot.IsCSave == 1 {
-					// 执行 CSave 命令
-					err := b.gameProcess.Command(config.Cluster, "Master", "c_save()")
-					if err != nil {
-						log.Println("CSave command error:", err)
-					}
-					// 等待保存完成
-					time.Sleep(2 * time.Second)
-				}
-				b.CreateSnapshotBackup(snapshotPrefix, config.Cluster)
-				// 删除快照
-				b.DeleteBackupSnapshots(snapshotPrefix, snapshot.MaxSnapshots, config.Cluster, config.Backup)
+			if seen[path] {
+				return fmt.Errorf("%w: 重复的文件名", ErrInvalid)
 			}
-		} else {
-			time.Sleep(1 * time.Minute)
+			seen[path] = true
+			paths = append(paths, path)
 		}
-	}
-}
-
-func sumMd5(filePath string) string {
-	// find save -type f -exec md5sum {} \; | awk '{print $1}' | sort | md5sum
-	comamd := "find " + filePath + " -type f -exec md5sum {} \\; | awk '{print $1}' | sort | md5sum"
-	info, err := shellUtils.ExecuteCommand(comamd)
-	if err != nil {
-		return ""
-	}
-	return info
-}
-
-func (b *BackupService) CreateSnapshotBackup(prefix, clusterName string) {
-
-	config, err := b.dstConfig.GetDstConfig(clusterName)
-	if err != nil {
-		log.Println("failed to get dst config:", err)
-		return
-	}
-
-	snapshotMd5FilePath := "./snapshotMd5"
-	fileUtils.CreateFileIfNotExists(snapshotMd5FilePath)
-
-	src := b.archive.ClusterPath(clusterName)
-	dst := filepath.Join(config.Backup, b.GenBackUpSnapshotName(prefix, clusterName))
-	log.Println("[Snapshot]正在定时创建游戏备份", "src: ", src, "dst: ", dst)
-	err = zip.Zip(src, dst)
-	if err != nil {
-		log.Println("[Snapshot]create backup error", err)
-	}
-}
-
-func (b *BackupService) DeleteBackupSnapshots(prefix string, maxSnapshots int, clusterName, backupPath string) {
-
-	log.Println("[Snapshot]正在删除快照备份", "maxSnapshots", maxSnapshots, "clusterName: ", clusterName)
-
-	backupList := b.GetBackupList(clusterName)
-	var newBackupList []BackupInfo
-	for i := range backupList {
-		name := backupList[i].FileName
-		if strings.HasPrefix(name, prefix) {
-			newBackupList = append(newBackupList, backupList[i])
-		}
-	}
-	if len(newBackupList) > maxSnapshots {
-		deleteBackupList := newBackupList[:len(newBackupList)-maxSnapshots]
-		for i := range deleteBackupList {
-			filePath := filepath.Join(backupPath, deleteBackupList[i].FileName)
-			log.Println("删除快照备份", filePath)
-			if !fileUtils.Exists(filePath) {
-				continue
-			}
-			err := fileUtils.DeleteFile(filePath)
-			if err != nil {
-				return
+		for i, path := range paths {
+			if err := os.Remove(path); err != nil {
+				return fmt.Errorf("已删除 %d 个备份，删除 %s 失败: %w", i, names[i], err)
 			}
 		}
+		return nil
+	})
+}
+
+const timeLayout = "2006年01月02日15点04分05秒"
+
+func (b *BackupService) GenGameBackUpName(cluster string) string {
+	return time.Now().Format(timeLayout) + "_" + cluster + ".zip"
+}
+
+// CreateBackup also serves the existing cron strategy, which ignores the return value.
+func (b *BackupService) CreateBackup(cluster, name string) error {
+	err := b.WithArchiveLock(func() error {
+		cfg, err := b.config(cluster)
+		if err != nil {
+			return err
+		}
+		if name == "" {
+			name = b.GenGameBackUpName(cfg.Cluster)
+		}
+		src, err := b.clusterPath(cfg.Cluster)
+		if err != nil {
+			return err
+		}
+		return b.createLocked(cfg, src, name, true)
+	})
+	if err != nil {
+		log.Printf("创建备份失败: %v", err)
 	}
-
+	return err
 }
 
-func (b *BackupService) backupPath() string {
-	// dstConfig := dstConfigUtils.GetDstConfig()
-	// backupPath := dstConfig.Backup
-	// if !fileUtils.Exists(backupPath) {
-	// 	log.Panicln("backup path is not exists")
-	// }
-	// return backupPath
-	return ""
-}
-
-var SeasonMap = map[string]string{
-	"spring": "春天",
-	"summer": "夏天",
-	"autumn": "秋天",
-	"winter": "冬天",
-}
-
-// GenGameBackUpName 备份名称增加存档信息如  猜猜我是谁的世界-10天-spring-1-20-2023071415
-func (b *BackupService) GenGameBackUpName(clusterName string) string {
-	// 简化实现，使用时间戳和集群名称
-	backupName := time.Now().Format("2006年01月02日15点04分05秒") + "_" + clusterName + ".zip"
-
-	return backupName
-}
-
-func (b *BackupService) GenBackUpSnapshotName(prefix, clusterName string) string {
-	backupName := b.GenGameBackUpName(clusterName)
-	backupName = prefix + backupName
-	return backupName
+func (b *BackupService) createLocked(cfg dstConfig.DstConfig, src, name string, save bool) error {
+	if err := checkDirectories(src, cfg.Backup); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(cfg.Backup, 0755); err != nil {
+		return err
+	}
+	dst, err := newBackupPath(cfg.Backup, name)
+	if err != nil {
+		return err
+	}
+	if save {
+		running, err := b.gameProcess.Status(cfg.Cluster, "Master")
+		if err != nil {
+			return fmt.Errorf("读取主世界状态失败: %w", err)
+		}
+		if running {
+			if err := b.gameProcess.Command(cfg.Cluster, "Master", "c_save()"); err != nil {
+				return fmt.Errorf("发送存档命令失败: %w", err)
+			}
+			time.Sleep(2 * time.Second)
+		}
+	}
+	return zip.Zip(src, dst)
 }

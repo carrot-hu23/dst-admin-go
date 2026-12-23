@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"dst-admin-go/internal/middleware"
 	"dst-admin-go/internal/pkg/context"
 	"dst-admin-go/internal/pkg/response"
 	"dst-admin-go/internal/pkg/utils/systemUtils"
@@ -32,27 +31,25 @@ func isValidLevelName(name string) bool {
 }
 
 type GameHandler struct {
-	process          game.Process
-	level            *level.LevelService
-	gameArchive      *gameArchive.GameArchive
-	levelConfigUtils *levelConfig.LevelConfigUtils
-	archive          *archive.PathResolver
+	process     game.Process
+	level       *level.LevelService
+	gameArchive *gameArchive.GameArchive
+	archive     *archive.PathResolver
 }
 
-func NewGameHandler(process game.Process, levelService *level.LevelService, gameArchive *gameArchive.GameArchive, levelConfigUtils *levelConfig.LevelConfigUtils, archive *archive.PathResolver) *GameHandler {
+func NewGameHandler(process game.Process, levelService *level.LevelService, gameArchive *gameArchive.GameArchive, archive *archive.PathResolver) *GameHandler {
 	return &GameHandler{
-		process:          process,
-		level:            levelService,
-		gameArchive:      gameArchive,
-		levelConfigUtils: levelConfigUtils,
-		archive:          archive,
+		process:     process,
+		level:       levelService,
+		gameArchive: gameArchive,
+		archive:     archive,
 	}
 }
 
 func (p *GameHandler) RegisterRoute(router *gin.RouterGroup) {
-	router.GET("/api/game/8level/start", p.Start, middleware.StartBeforeMiddleware(p.archive, p.levelConfigUtils))
+	router.GET("/api/game/8level/start", p.Start)
 	router.GET("/api/game/8level/stop", p.Stop)
-	router.GET("/api/game/8level/start/all", p.StartAll, middleware.StartBeforeMiddleware(p.archive, p.levelConfigUtils))
+	router.GET("/api/game/8level/start/all", p.StartAll)
 	router.GET("/api/game/8level/stop/all", p.StopAll)
 	router.POST("/api/game/8level/command", p.Command)
 	router.GET("/api/game/8level/status", p.Status)
@@ -117,6 +114,7 @@ func (p *GameHandler) Start(ctx *gin.Context) {
 	}
 	err := p.process.Start(clusterName, levelName)
 	if err != nil {
+		ctx.Abort()
 		ctx.JSON(http.StatusOK, response.Response{Code: 500, Msg: "failed to start game server: " + err.Error()})
 	} else {
 		ctx.JSON(http.StatusOK, response.Response{Code: 200, Msg: "success"})
@@ -135,6 +133,7 @@ func (p *GameHandler) StartAll(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
 	err := p.process.StartAll(clusterName)
 	if err != nil {
+		ctx.Abort()
 		ctx.JSON(http.StatusOK, response.Response{Code: 500, Msg: "failed to start all game servers: " + err.Error()})
 	} else {
 		ctx.JSON(http.StatusOK, response.Response{Code: 200, Msg: "success"})
@@ -191,8 +190,12 @@ func (p *GameHandler) Command(ctx *gin.Context) {
 		return
 	}
 	status, err := p.process.Status(clusterName, command.LevelName)
+	if err != nil {
+		response.FailWithMessage(err.Error(), ctx)
+		return
+	}
 	if !status {
-		ctx.JSON(http.StatusOK, response.Response{Code: 200, Msg: "game server is not running"})
+		ctx.JSON(http.StatusOK, response.Response{Code: 409, Msg: "游戏世界未运行"})
 		return
 	}
 	err = p.process.Command(clusterName, command.LevelName, command.Command)
@@ -204,6 +207,7 @@ func (p *GameHandler) Command(ctx *gin.Context) {
 }
 
 type LevelStatus struct {
+	ArchiveGeneration uint64                `json:"archiveGeneration"`
 	Ps                game.DstPsAux         `json:"Ps"`
 	RunVersion        int64                 `json:"runVersion"`
 	Status            bool                  `json:"status"`
@@ -227,7 +231,11 @@ func (p *GameHandler) Status(ctx *gin.Context) {
 	ctx.Header("Cache-Control", "no-store")
 
 	clusterName := context.GetClusterName(ctx)
-	levelList := p.level.GetLevelList(clusterName)
+	levelList, generation, err := p.level.LevelSnapshot(clusterName, true)
+	if err != nil {
+		response.FailWithMessage(err.Error(), ctx)
+		return
+	}
 	length := len(levelList)
 	result := make([]LevelStatus, length)
 
@@ -246,6 +254,7 @@ func (p *GameHandler) Status(ctx *gin.Context) {
 				ps := p.process.PsAuxSpecified(clusterName, levelItem.Uuid)
 				status, _ := p.process.Status(clusterName, levelItem.Uuid)
 				result[index] = LevelStatus{
+					ArchiveGeneration: generation,
 					Ps:                ps,
 					Status:            status,
 					RunVersion:        levelItem.RunVersion,
@@ -268,6 +277,7 @@ func (p *GameHandler) Status(ctx *gin.Context) {
 		for i := range levelList {
 			levelItem := levelList[i]
 			result[i] = LevelStatus{
+				ArchiveGeneration: generation,
 				Status:            false,
 				RunVersion:        levelItem.RunVersion,
 				LevelName:         levelItem.LevelName,

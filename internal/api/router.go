@@ -6,6 +6,7 @@ import (
 	"dst-admin-go/internal/config"
 	"dst-admin-go/internal/middleware"
 	"dst-admin-go/internal/service/archive"
+	"dst-admin-go/internal/service/autocheck"
 	"dst-admin-go/internal/service/backup"
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/dstMap"
@@ -33,7 +34,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const panelVersion = "1.6.5.1"
+const panelVersion = "1.6.6"
 const versionPath = "/api/version"
 
 // File-serving errors can clear Cache-Control before writing their status.
@@ -128,13 +129,14 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 	loginService := login.NewLoginService(cfg)
 	levelConfigUtils := levelConfig.NewLevelConfigUtils(resolverService)
 	patchService := flpatch.NewService(dstConfigService)
-	gameProcess := game.NewGame(dstConfigService, levelConfigUtils, patchService, modDownloadService)
+	rawProcess := game.NewGame(dstConfigService, levelConfigUtils, patchService, modDownloadService)
 
 	gameConfigService := gameConfig.NewGameConfig(resolverService, levelConfigUtils)
-	backupService := backup.NewBackupService(resolverService, dstConfigService, gameProcess)
+	backupService := backup.NewBackupService(resolverService, dstConfigService, rawProcess)
+	gameProcess := autocheck.NewService(db, rawProcess, updateService, dstConfigService, resolverService)
 	levelService := level.NewLevelService(gameProcess, dstConfigService, resolverService, levelConfigUtils)
 	playerService := player.NewPlayerService(resolverService)
-	gameArchiveService := gameArchive.NewGameArchive(gameConfigService, levelService, resolverService, patchService)
+	gameArchiveService := gameArchive.NewGameArchive(gameConfigService, resolverService, patchService)
 	modService := mod.NewModService(db, dstConfigService, resolverService, cfg.DataDir)
 	scheduleService := schedule.NewScheduleService(db, gameProcess, backupService, updateService, dstConfigService)
 
@@ -145,9 +147,9 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 
 	//  handler
 	updateHandler := handler.NewUpdateHandler(updateService)
-	gameHandler := handler.NewGameHandler(gameProcess, levelService, gameArchiveService, levelConfigUtils, resolverService)
+	gameHandler := handler.NewGameHandler(gameProcess, levelService, gameArchiveService, resolverService)
 	gameConfigHandler := handler.NewGameConfigHandler(gameConfigService)
-	dstConfigHandler := handler.NewDstConfigHandler(dstConfigService, resolverService)
+	dstConfigHandler := handler.NewDstConfigHandler(dstConfigService, resolverService, backupService.RescheduleSnapshots)
 	loginHandler := handler.NewLoginHandler(loginService)
 	backupHandler := handler.NewBackupHandler(backupService)
 	levelHandler := handler.NewLevelHandler(levelService)
@@ -171,12 +173,16 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 
 	//  route
 	updateHandler.RegisterRoute(router)
+	handler.NewAutoCheckHandler(gameProcess).RegisterRoute(router)
 	handler.NewModDownloadHandler(modDownloadService).RegisterRoute(router)
 	gameHandler.RegisterRoute(router)
+	gameHandler.RegisterMaintenance(router, backupService)
+	handler.RegisterWebLinks(router, db)
 	gameConfigHandler.RegisterRoute(router)
 	dstConfigHandler.RegisterRoute(router)
 	loginHandler.RegisterRoute(router)
 	backupHandler.RegisterRoute(router)
+	go backupService.ScheduleBackupSnapshots()
 	levelHandler.RegisterRoute(router)
 	playerHandler.RegisterRoute(router)
 	levelLogHandler.RegisterRoute(router)
@@ -187,6 +193,6 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 	statisticsHandler.RegisterRoute(router)
 	modHandler.RegisterRoute(router)
 	scheduleHandler.RegisterRoute(router)
-	handler.NewFlPatchHandler(patchService).RegisterRoute(router)
+	handler.NewFlPatchHandler(patchService, resolverService).RegisterRoute(router)
 
 }

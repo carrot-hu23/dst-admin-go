@@ -1,10 +1,10 @@
 package levelConfig
 
 import (
-	"dst-admin-go/internal/pkg/utils/dstUtils"
 	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/service/archive"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -82,30 +82,49 @@ func NewLevelConfigUtils(archive *archive.PathResolver) *LevelConfigUtils {
 	}
 }
 
-func (p *LevelConfigUtils) initLevel(levelFolderPath string, level *LevelInfo) {
+func WriteLevel(dir string, level *LevelInfo) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	var batch fileUtils.Batch
+	defer batch.Cleanup()
+	if err := stageLevel(&batch, dir, level, true); err != nil {
+		return err
+	}
+	return batch.Commit()
+}
 
-	lPath := filepath.Join(levelFolderPath, "leveldataoverride.lua")
-	mPath := filepath.Join(levelFolderPath, "modoverrides.lua")
-	sPath := filepath.Join(levelFolderPath, "server.ini")
+func StageLevel(batch *fileUtils.Batch, dir string, level *LevelInfo) error {
+	return stageLevel(batch, dir, level, false)
+}
 
-	fileUtils.CreateFileIfNotExists(lPath)
-	fileUtils.CreateFileIfNotExists(mPath)
-	fileUtils.CreateFileIfNotExists(sPath)
-
-	fileUtils.WriterTXT(lPath, level.Leveldataoverride)
-	fileUtils.WriterTXT(mPath, level.Modoverrides)
-	serverBuf := dstUtils.ParseTemplate("./static/template/server.ini", level.ServerIni)
-	fileUtils.WriterTXT(sPath, serverBuf)
+func stageLevel(batch *fileUtils.Batch, dir string, level *LevelInfo, create bool) error {
+	server, err := serverIniBytes(dir, level.ServerIni, create)
+	if err != nil {
+		return fmt.Errorf("%s/server.ini: %w", level.Uuid, err)
+	}
+	for _, file := range []struct{ name, content string }{
+		{"leveldataoverride.lua", level.Leveldataoverride},
+		{"modoverrides.lua", level.Modoverrides},
+		{"server.ini", string(server)},
+	} {
+		if err = batch.Stage(filepath.Join(dir, file.name), []byte(file.content)); err != nil {
+			return fmt.Errorf("%s/%s: %w", level.Uuid, file.name, err)
+		}
+	}
+	return nil
 }
 
 func (p *LevelConfigUtils) GetLevelConfig(clusterName string) (*LevelConfig, error) {
 	clusterBasePath := p.archive.ClusterPath(clusterName)
 	jsonPath := filepath.Join(clusterBasePath, "level.json")
-	fileUtils.CreateDirIfNotExists(clusterBasePath)
-	// fileUtils.CreateFileIfNotExists(jsonPath)
+	if err := os.MkdirAll(clusterBasePath, 0755); err != nil {
+		return nil, err
+	}
 	if !fileUtils.Exists(jsonPath) {
-		fileUtils.CreateFile(jsonPath)
-		fileUtils.WriterTXT(jsonPath, "{}")
+		if err := fileUtils.WriteAtomic(jsonPath, []byte("{}")); err != nil {
+			return nil, err
+		}
 	}
 	// 打开JSON文件
 	file, err := os.Open(jsonPath)
@@ -135,14 +154,15 @@ func (p *LevelConfigUtils) GetLevelConfig(clusterName string) (*LevelConfig, err
 				Modoverrides:      "return {}",
 				ServerIni:         NewMasterServerIni(),
 			}
-			p.initLevel(filepath.Join(clusterBasePath, "Master"), &master)
+			if err := WriteLevel(masterLevelPath, &master); err != nil {
+				return nil, err
+			}
 			config.LevelList = append(config.LevelList, Item{
 				Name: "Forest",
 				File: "Master",
 			})
-			err = p.SaveLevelConfig(clusterName, &config)
-			if err != nil {
-				log.Println(err)
+			if err := p.SaveLevelConfig(clusterName, &config); err != nil {
+				return nil, err
 			}
 		} else {
 			config.LevelList = append(config.LevelList, Item{
@@ -156,9 +176,8 @@ func (p *LevelConfigUtils) GetLevelConfig(clusterName string) (*LevelConfig, err
 					File: "Caves",
 				})
 			}
-			err = p.SaveLevelConfig(clusterName, &config)
-			if err != nil {
-				log.Println(err)
+			if err := p.SaveLevelConfig(clusterName, &config); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -169,19 +188,9 @@ func (p *LevelConfigUtils) GetLevelConfig(clusterName string) (*LevelConfig, err
 func (p *LevelConfigUtils) SaveLevelConfig(clusterName string, levelConfig *LevelConfig) error {
 	clusterBasePath := p.archive.ClusterPath(clusterName)
 	jsonPath := filepath.Join(clusterBasePath, "level.json")
-	fileUtils.CreateFileIfNotExists(jsonPath)
-	// 打开JSON文件
-	file, err := os.Open(jsonPath)
+	data, err := json.Marshal(levelConfig)
 	if err != nil {
-		log.Println("无法打开level.json文件:", err)
 		return err
 	}
-	defer file.Close()
-
-	bytes, err := json.Marshal(levelConfig)
-	if err != nil {
-		log.Println("json 解析错误")
-	}
-	fileUtils.WriterTXT(jsonPath, string(bytes))
-	return err
+	return fileUtils.WriteAtomic(jsonPath, data)
 }

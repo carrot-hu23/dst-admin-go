@@ -6,67 +6,83 @@ import (
 	"io"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
 
-func zipDir(dirPath string, zipWriter *zip.Writer, basePath string) error {
-	fileInfos, err := os.ReadDir(dirPath)
+// Zip publishes only a complete archive, without overwriting an existing backup.
+func Zip(sourceDir, targetZip string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(targetZip), ".backup-*")
 	if err != nil {
 		return err
 	}
-
-	for _, fileInfo := range fileInfos {
-		path := filepath.Join(dirPath, fileInfo.Name())
-		if fileInfo.IsDir() {
-			err := zipDir(path, zipWriter, basePath)
-			if err != nil {
-				return err
-			}
-		} else {
-			file, err := os.Open(path)
-			if err != nil {
-				return err
-			}
-			defer file.Close()
-
-			relPath, err := filepath.Rel(basePath, path)
-			if err != nil {
-				return err
-			}
-
-			zipEntry, err := zipWriter.Create(filepath.ToSlash(relPath))
-			if err != nil {
-				return err
-			}
-
-			_, err = io.Copy(zipEntry, file)
-			if err != nil {
-				return err
-			}
+	defer os.Remove(tmp.Name())
+	w := zip.NewWriter(tmp)
+	err = filepath.WalkDir(sourceDir, func(name string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return errors.New("存档包含链接或特殊文件: " + name)
+		}
+		rel, err := filepath.Rel(filepath.Dir(sourceDir), name)
+		if err != nil {
+			return err
+		}
+		entry := filepath.ToSlash(rel)
+		if d.IsDir() {
+			_, err = w.Create(entry + "/")
+			return err
+		}
+		file, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		dst, err := w.Create(entry)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(dst, file)
+		return err
+	})
+	if closeErr := w.Close(); err == nil {
+		err = closeErr
 	}
-
-	return nil
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return Publish(tmp.Name(), targetZip)
 }
 
-func Zip(sourceDir, targetZip string) error {
-	zipFile, err := os.Create(targetZip)
+// Publish moves a completed ZIP without overwriting a backup. On volumes
+// without hard links, reserve the destination exclusively before renaming.
+func Publish(src, dst string) error {
+	if err := os.Link(src, dst); err == nil {
+		if err := os.Remove(src); err != nil {
+			return errors.Join(err, os.Remove(dst))
+		}
+		return nil
+	} else if os.IsExist(err) {
+		return err
+	}
+	reservation, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	defer zipFile.Close()
-
-	zipWriter := zip.NewWriter(zipFile)
-	defer zipWriter.Close()
-
-	basePath := filepath.Dir(sourceDir)
-
-	err = zipDir(sourceDir, zipWriter, basePath)
-	if err != nil {
-		return err
+	if err := reservation.Close(); err != nil {
+		return errors.Join(err, os.Remove(dst))
 	}
-
+	if err := os.Rename(src, dst); err != nil {
+		return errors.Join(err, os.Remove(dst))
+	}
 	return nil
 }
 
@@ -114,103 +130,81 @@ func Unzip(zipFile, destDir string) error {
 	return nil
 }
 
+// Unzip3 extracts one cluster into a private, empty staging directory.
 func Unzip3(source, destination string) error {
 	reader, err := zip.OpenReader(source)
 	if err != nil {
 		return err
 	}
 	defer reader.Close()
-
-	var clusterIniPath string
-	for _, file := range reader.File {
-		if strings.HasSuffix(file.Name, "cluster.ini") {
-			clusterIniPath = file.Name
-			break
+	names := make([]string, len(reader.File))
+	var root string
+	found := false
+	for i, f := range reader.File {
+		name := strings.ReplaceAll(f.Name, "\\", "/")
+		if name == "" || strings.HasPrefix(name, "/") || strings.ContainsAny(name, ":\x00") ||
+			strings.Contains("/"+name+"/", "/../") || !filepath.IsLocal(filepath.FromSlash(name)) {
+			return errors.New("压缩包包含无效路径")
+		}
+		if !f.Mode().IsRegular() && !f.Mode().IsDir() {
+			return errors.New("压缩包包含链接或特殊文件")
+		}
+		name = path.Clean(name)
+		names[i] = name
+		if path.Base(name) == "cluster.ini" && !f.Mode().IsDir() {
+			if found {
+				return errors.New("压缩包中存在多个 cluster.ini")
+			}
+			found = true
+			root = strings.TrimSuffix(name, "cluster.ini")
 		}
 	}
-
-	if clusterIniPath == "" {
+	if !found {
 		return errors.New("压缩包中缺少 cluster.ini 文件")
 	}
-
-	clusterPath := filepath.Dir(clusterIniPath)
-	clusterPath = strings.TrimSuffix(clusterPath, "/")
-	clusterPath = strings.TrimSuffix(clusterPath, "\\")
-	log.Println("clusterPath", clusterPath)
-	for _, file := range reader.File {
-		// 获取相对路径
-		relativePath := strings.TrimPrefix(file.Name, clusterPath)
-		relativePath = strings.TrimPrefix(relativePath, "/")
-		relativePath = strings.TrimPrefix(relativePath, "\\")
-
-		extractedFilePath := filepath.Join(destination, relativePath)
-		log.Println("extractedFilePath", extractedFilePath)
-		if file.FileInfo().IsDir() {
-			os.MkdirAll(extractedFilePath, os.ModePerm)
+	for i, f := range reader.File {
+		name := names[i]
+		if f.Mode().IsDir() && (name == "." || strings.HasPrefix(root, name+"/")) {
 			continue
 		}
-
-		if err := os.MkdirAll(filepath.Dir(extractedFilePath), os.ModePerm); err != nil {
-			return err
+		rel, ok := strings.CutPrefix(name, root)
+		if !ok || rel == "" || rel == "." {
+			return errors.New("压缩包包含集群目录外的文件")
 		}
-
-		writer, err := os.Create(extractedFilePath)
-		if err != nil {
-			return err
+		target := filepath.Join(destination, filepath.FromSlash(rel))
+		if f.Mode().IsDir() {
+			if err := os.MkdirAll(target, 0755); err != nil {
+				return err
+			}
+			continue
 		}
-		defer writer.Close()
-
-		reader, err := file.Open()
-		if err != nil {
-			return err
-		}
-		defer reader.Close()
-
-		if _, err := io.Copy(writer, reader); err != nil {
+		if err := extractFile(f, target); err != nil {
 			return err
 		}
 	}
-
 	return nil
 }
 
-//func Unzip3(source, destination string) error {
-//	reader, err := zip.OpenReader(source)
-//	if err != nil {
-//		return err
-//	}
-//	defer reader.Close()
-//
-//	for _, file := range reader.File {
-//		filePath := filepath.Join(destination, file.Name)
-//		if file.FileInfo().IsDir() {
-//			os.MkdirAll(filePath, os.ModePerm)
-//			continue
-//		}
-//
-//		if err := os.MkdirAll(filepath.Dir(filePath), os.ModePerm); err != nil {
-//			return err
-//		}
-//
-//		writer, err := os.Create(filePath)
-//		if err != nil {
-//			return err
-//		}
-//		defer writer.Close()
-//
-//		reader, err := file.Open()
-//		if err != nil {
-//			return err
-//		}
-//		defer reader.Close()
-//
-//		if _, err := io.Copy(writer, reader); err != nil {
-//			return err
-//		}
-//	}
-//
-//	return nil
-//}
+func extractFile(f *zip.File, target string) error {
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		return err
+	}
+	src, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	// Reading through EOF checks the ZIP entry's size and CRC.
+	_, err = io.Copy(out, src)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
 
 func Unzip2(zipFile, destDir, newName string) error {
 	r, err := zip.OpenReader(zipFile)

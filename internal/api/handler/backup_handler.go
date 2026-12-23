@@ -1,14 +1,15 @@
 package handler
 
 import (
-	"dst-admin-go/internal/database"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+
 	"dst-admin-go/internal/model"
 	"dst-admin-go/internal/pkg/context"
 	"dst-admin-go/internal/pkg/response"
 	"dst-admin-go/internal/service/backup"
-	"log"
-	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -37,6 +38,27 @@ func (h *BackupHandler) RegisterRoute(router *gin.RouterGroup) {
 	router.GET("/api/game/backup/snapshot/list", h.BackupSnapshotsList)
 }
 
+func backupFailure(ctx *gin.Context, err error) {
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, backup.ErrInvalid):
+		status = http.StatusBadRequest
+	case errors.Is(err, backup.ErrConflict), errors.Is(err, os.ErrExist):
+		status = http.StatusConflict
+	case errors.Is(err, os.ErrNotExist):
+		status = http.StatusNotFound
+	}
+	ctx.AbortWithStatusJSON(status, response.Response{Code: status, Msg: err.Error()})
+}
+
+func backupResult(ctx *gin.Context, err error, msg string) {
+	if err != nil {
+		backupFailure(ctx, err)
+		return
+	}
+	response.OkWithMessage(msg, ctx)
+}
+
 // DeleteBackup 删除备份
 // @Summary 删除备份
 // @Description 删除指定的备份文件
@@ -50,15 +72,11 @@ func (h *BackupHandler) DeleteBackup(ctx *gin.Context) {
 	var body struct {
 		FileNames []string `json:"fileNames"`
 	}
-	if err := ctx.BindJSON(&body); err != nil {
+	if err := ctx.ShouldBindJSON(&body); err != nil {
+		backupFailure(ctx, backup.ErrInvalid)
 		return
 	}
-	h.backupService.DeleteBackup(ctx, body.FileNames)
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "delete backups success",
-		Data: nil,
-	})
+	backupResult(ctx, h.backupService.DeleteBackup(context.GetClusterName(ctx), body.FileNames), "delete backups success")
 }
 
 // DownloadBackup 下载备份
@@ -67,11 +85,13 @@ func (h *BackupHandler) DeleteBackup(ctx *gin.Context) {
 // @Tags backup
 // @Accept json
 // @Produce json
-// @Param backupName query string true "备份文件名"
+// @Param fileName query string true "备份文件名"
 // @Success 200 {object} response.Response
 // @Router /api/game/backup/download [get]
 func (h *BackupHandler) DownloadBackup(ctx *gin.Context) {
-	h.backupService.DownloadBackup(ctx)
+	if err := h.backupService.DownloadBackup(ctx, context.GetClusterName(ctx), ctx.Query("fileName")); err != nil {
+		backupFailure(ctx, err)
+	}
 }
 
 // GetBackupList 获取备份列表
@@ -84,12 +104,12 @@ func (h *BackupHandler) DownloadBackup(ctx *gin.Context) {
 // @Router /api/game/backup [get]
 func (h *BackupHandler) GetBackupList(ctx *gin.Context) {
 	ctx.Header("Cache-Control", "no-store")
-	clusterName := context.GetClusterName(ctx)
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "get backup list success",
-		Data: h.backupService.GetBackupList(clusterName),
-	})
+	list, err := h.backupService.GetBackupList(context.GetClusterName(ctx))
+	if err != nil {
+		backupFailure(ctx, err)
+		return
+	}
+	response.OkWithData(list, ctx)
 }
 
 // RenameBackup 重命名备份
@@ -107,16 +127,11 @@ func (h *BackupHandler) RenameBackup(ctx *gin.Context) {
 		FileName string `json:"fileName"`
 		NewName  string `json:"newName"`
 	}
-	if err := ctx.BindJSON(&body); err != nil {
+	if err := ctx.ShouldBindJSON(&body); err != nil {
+		backupFailure(ctx, backup.ErrInvalid)
 		return
 	}
-	h.backupService.RenameBackup(ctx, body.FileName, body.NewName)
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "rename backup success",
-		Data: nil,
-	})
+	backupResult(ctx, h.backupService.RenameBackup(context.GetClusterName(ctx), body.FileName, body.NewName), "rename backup success")
 }
 
 // RestoreBackup 恢复备份
@@ -129,15 +144,8 @@ func (h *BackupHandler) RenameBackup(ctx *gin.Context) {
 // @Success 200 {object} response.Response
 // @Router /api/game/backup/restore [get]
 func (h *BackupHandler) RestoreBackup(ctx *gin.Context) {
-	backupName := ctx.Query("backupName")
-
-	h.backupService.RestoreBackup(ctx, backupName)
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "restore backup success",
-		Data: nil,
-	})
+	ctx.Header("Cache-Control", "no-store")
+	backupResult(ctx, h.backupService.RestoreBackup(context.GetClusterName(ctx), ctx.Query("backupName")), "restore backup success")
 }
 
 // UploadBackup 上传备份
@@ -150,15 +158,12 @@ func (h *BackupHandler) RestoreBackup(ctx *gin.Context) {
 // @Router /api/game/backup/upload [post]
 func (h *BackupHandler) UploadBackup(ctx *gin.Context) {
 
-	if !h.backupService.UploadBackup(ctx) {
+	form, err := ctx.MultipartForm()
+	if err != nil {
+		backupFailure(ctx, backup.ErrInvalid)
 		return
 	}
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "upload backup success",
-		Data: nil,
-	})
+	backupResult(ctx, h.backupService.UploadBackup(context.GetClusterName(ctx), form.File["file"]), "upload backup success")
 }
 
 // CreateBackup 创建备份
@@ -172,19 +177,16 @@ func (h *BackupHandler) UploadBackup(ctx *gin.Context) {
 // @Router /api/game/backup [post]
 func (h *BackupHandler) CreateBackup(ctx *gin.Context) {
 	var body struct {
-		BackupName string `json:"backupName"`
+		BackupName string `json:"backupName" form:"backupName"`
 	}
-	if err := ctx.ShouldBind(&body); err != nil {
-		body.BackupName = ""
+	if err := ctx.ShouldBind(&body); err != nil && !errors.Is(err, io.EOF) {
+		backupFailure(ctx, backup.ErrInvalid)
+		return
 	}
-	clusterName := context.GetClusterName(ctx)
-	h.backupService.CreateBackup(clusterName, body.BackupName)
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "create backup success",
-		Data: nil,
-	})
+	if body.BackupName == "" {
+		body.BackupName = ctx.Query("backupName")
+	}
+	backupResult(ctx, h.backupService.CreateBackup(context.GetClusterName(ctx), body.BackupName), "create backup success")
 }
 
 // SaveBackupSnapshotsSetting 保存快照设置
@@ -198,27 +200,17 @@ func (h *BackupHandler) CreateBackup(ctx *gin.Context) {
 // @Router /api/game/backup/snapshot/setting [post]
 func (h *BackupHandler) SaveBackupSnapshotsSetting(ctx *gin.Context) {
 
-	var backupSnapshot model.BackupSnapshot
-	var oldBackupSnapshot model.BackupSnapshot
-	err := ctx.ShouldBind(&backupSnapshot)
-	if err != nil {
-		log.Panicln("参数错误", err)
+	var input model.BackupSnapshot
+	if err := ctx.ShouldBind(&input); err != nil {
+		backupFailure(ctx, backup.ErrInvalid)
+		return
 	}
-	db := database.Db
-	db.First(&oldBackupSnapshot)
-
-	oldBackupSnapshot.Enable = backupSnapshot.Enable
-	oldBackupSnapshot.Interval = backupSnapshot.Interval
-	oldBackupSnapshot.MaxSnapshots = backupSnapshot.MaxSnapshots
-	oldBackupSnapshot.IsCSave = backupSnapshot.IsCSave
-
-	db.Save(&oldBackupSnapshot)
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: oldBackupSnapshot,
-	})
+	saved, err := h.backupService.SaveSnapshotSettings(context.GetClusterName(ctx), input)
+	if err != nil {
+		backupFailure(ctx, err)
+		return
+	}
+	response.OkWithData(saved, ctx)
 }
 
 // GetBackupSnapshotsSetting 获取快照设置
@@ -231,15 +223,13 @@ func (h *BackupHandler) SaveBackupSnapshotsSetting(ctx *gin.Context) {
 // @Router /api/game/backup/snapshot/setting [get]
 func (h *BackupHandler) GetBackupSnapshotsSetting(ctx *gin.Context) {
 
-	var oldBackupSnapshot model.BackupSnapshot
-	db := database.Db
-	db.First(&oldBackupSnapshot)
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: oldBackupSnapshot,
-	})
+	ctx.Header("Cache-Control", "no-store")
+	settings, err := h.backupService.SnapshotSettings(context.GetClusterName(ctx))
+	if err != nil {
+		backupFailure(ctx, err)
+		return
+	}
+	response.OkWithData(settings, ctx)
 }
 
 // BackupSnapshotsList 获取快照列表
@@ -254,18 +244,16 @@ func (h *BackupHandler) BackupSnapshotsList(ctx *gin.Context) {
 	ctx.Header("Cache-Control", "no-store")
 	clusterName := context.GetClusterName(ctx)
 
-	var snapshotBackupList []backup.BackupInfo
-	backupList := h.backupService.GetBackupList(clusterName)
-	for i := range backupList {
-		name := backupList[i].FileName
-		if strings.HasPrefix(name, "(snapshot)") && strings.Contains(name, clusterName) {
-			snapshotBackupList = append(snapshotBackupList, backupList[i])
+	list, err := h.backupService.GetBackupList(clusterName)
+	if err != nil {
+		backupFailure(ctx, err)
+		return
+	}
+	snapshots := []backup.BackupInfo{}
+	for _, item := range list {
+		if backup.IsSnapshot(item.FileName, clusterName) {
+			snapshots = append(snapshots, item)
 		}
 	}
-
-	ctx.JSON(http.StatusOK, response.Response{
-		Code: 200,
-		Msg:  "success",
-		Data: snapshotBackupList,
-	})
+	response.OkWithData(snapshots, ctx)
 }

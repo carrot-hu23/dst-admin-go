@@ -323,7 +323,6 @@
 package game
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"log"
@@ -349,46 +348,44 @@ func NewClusterContainer() *ClusterContainer {
 	}
 }
 
-func (receiver *ClusterContainer) StartLevel(cluster, levelName string, bin int, steamcmd, dstServerInstall, ugcDirectory, persistent_storage_root, conf_dir string) {
-	//receiver.lock.Lock()
-	//defer receiver.lock.Unlock()
-
+func (receiver *ClusterContainer) StartLevel(cluster, levelName string, bin int, steamcmd, dstServerInstall, ugcDirectory, persistent_storage_root, conf_dir string) error {
 	key := cluster + "_" + levelName
-	log.Println("正在启动 ", key)
-	value, ok := receiver.container[key]
-	if !ok {
+	receiver.lock.Lock()
+	value := receiver.container[key]
+	// A stopped instance may still hold the previous storage root or conf_dir.
+	if value == nil || !value.Status() {
 		value = NewLevelInstance(cluster, levelName, bin, steamcmd, dstServerInstall, ugcDirectory, persistent_storage_root, conf_dir)
 		receiver.container[key] = value
-	} else {
-		if value.dstSeverInstall != dstServerInstall {
-			receiver.Remove(cluster, levelName)
-			value = NewLevelInstance(cluster, levelName, bin, steamcmd, dstServerInstall, ugcDirectory, persistent_storage_root, conf_dir)
-			receiver.container[key] = value
-		}
 	}
-	value.Start()
+	receiver.lock.Unlock()
+	return value.Start()
 }
 
-func (receiver *ClusterContainer) StopLevel(cluster, levelName string) {
-	key := cluster + "_" + levelName
-	value, ok := receiver.container[key]
-	log.Println("正在停止世界", cluster, levelName)
-	if ok {
-		value.Stop()
+func (receiver *ClusterContainer) StopLevel(cluster, levelName string) error {
+	receiver.lock.RLock()
+	value := receiver.container[cluster+"_"+levelName]
+	receiver.lock.RUnlock()
+	if value == nil {
+		return nil
 	}
+	return value.Stop()
 }
 
-func (receiver *ClusterContainer) Send(cluster, levelName, message string) {
-	key := cluster + "_" + levelName
-	value, ok := receiver.container[key]
-	if ok {
-		value.Send(message)
+func (receiver *ClusterContainer) Send(cluster, levelName, message string) error {
+	receiver.lock.RLock()
+	value := receiver.container[cluster+"_"+levelName]
+	receiver.lock.RUnlock()
+	if value == nil {
+		return fmt.Errorf("世界未启动: %s", levelName)
 	}
+	return value.Send(message)
 }
 
 func (receiver *ClusterContainer) Status(cluster, levelName string) bool {
 	key := cluster + "_" + levelName
+	receiver.lock.RLock()
 	value, ok := receiver.container[key]
+	receiver.lock.RUnlock()
 	if ok {
 		return value.Status()
 	}
@@ -397,7 +394,9 @@ func (receiver *ClusterContainer) Status(cluster, levelName string) bool {
 
 func (receiver *ClusterContainer) MemUsage(cluster, levelName string) float64 {
 	key := cluster + "_" + levelName
+	receiver.lock.RLock()
 	value, ok := receiver.container[key]
+	receiver.lock.RUnlock()
 	if ok {
 		return value.GetProcessMemInfo()
 	}
@@ -406,7 +405,9 @@ func (receiver *ClusterContainer) MemUsage(cluster, levelName string) float64 {
 
 func (receiver *ClusterContainer) CpuUsage(cluster, levelName string) float64 {
 	key := cluster + "_" + levelName
+	receiver.lock.RLock()
 	value, ok := receiver.container[key]
+	receiver.lock.RUnlock()
 	if ok {
 		return value.GetProcessCpuInfo()
 	}
@@ -414,8 +415,8 @@ func (receiver *ClusterContainer) CpuUsage(cluster, levelName string) float64 {
 }
 
 func (receiver *ClusterContainer) Remove(cluster, levelName string) {
-	receiver.lock.RLock()
-	defer receiver.lock.RUnlock()
+	receiver.lock.Lock()
+	defer receiver.lock.Unlock()
 	key := cluster + "_" + levelName
 	delete(receiver.container, key)
 }
@@ -424,7 +425,7 @@ type LevelInstance struct {
 	running atomic.Bool
 	lock    sync.Mutex
 	stdin   io.WriteCloser
-	stdout  io.ReadCloser
+	done    chan struct{}
 	pid     int
 
 	cluster                 string
@@ -438,11 +439,10 @@ type LevelInstance struct {
 }
 
 func NewLevelInstance(cluster, levelName string, bin int, steamcmd, dstServerInstall, ugc_directory, persistent_storage_root, conf_dir string) *LevelInstance {
-	running := atomic.Bool{}
-	running.Store(false)
+
 	game := &LevelInstance{
-		lock:                    sync.Mutex{},
-		running:                 running,
+		lock: sync.Mutex{},
+
 		cluster:                 cluster,
 		levelName:               levelName,
 		bin:                     bin,
@@ -459,25 +459,16 @@ func (receiver *LevelInstance) Status() bool {
 	return receiver.running.Load()
 }
 
-func (receiver *LevelInstance) Start() {
-	if receiver.running.Load() == true {
-		return
-	}
+func (receiver *LevelInstance) Start() error {
 	receiver.lock.Lock()
-	// 创建输出文件
-	tLogsTxt := receiver.cluster + "_" + receiver.levelName + "_log"
-	logFile, err := os.Create(tLogsTxt)
-	if err != nil {
-		log.Println("Error creating log file:", err)
-		return
+	defer receiver.lock.Unlock()
+	if receiver.running.Load() {
+		return nil
 	}
-	defer func(logFile *os.File) {
-		err := logFile.Close()
-		if err != nil {
-			receiver.lock.Unlock()
-		}
-	}(logFile)
-
+	logFile, err := os.Create(receiver.cluster + "_" + receiver.levelName + "_log")
+	if err != nil {
+		return err
+	}
 	var args []string
 	if receiver.bin == 32 {
 		args = append(args, "./dontstarve_dedicated_server_nullrenderer.exe")
@@ -509,89 +500,73 @@ func (receiver *LevelInstance) Start() {
 		cmd.Dir = receiver.dstSeverInstall + "\\bin64"
 	}
 
-	receiver.running.Store(true)
-	receiver.lock.Unlock()
-	// 获取子进程的 stdin、stdout 和 stderr
-	receiver.stdin, err = cmd.StdinPipe()
+	cmd.Stdout = io.MultiWriter(os.Stdout, logFile)
+	cmd.Stderr = io.MultiWriter(os.Stderr, logFile)
+	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		log.Printf("Error getting stdin pipe: %v\n", err)
-		return
+		logFile.Close()
+		return err
 	}
-	receiver.stdout, err = cmd.StdoutPipe()
-	if err != nil {
-		log.Printf("Error getting stdout pipe: %v\n", err)
-		return
+	if err = cmd.Start(); err != nil {
+		stdin.Close()
+		logFile.Close()
+		return err
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		log.Printf("Error getting stderr pipe: %v\n", err)
-		return
-	}
-
-	// 启动子进程
-	if err := cmd.Start(); err != nil {
-		fmt.Printf("Error starting command: %v\n", err)
-		return
-	}
-
+	receiver.stdin = stdin
 	receiver.pid = cmd.Process.Pid
-	// 开启 goroutine 实时读取子进程的输出并写入文件和控制台
+	receiver.done = make(chan struct{})
+	receiver.running.Store(true)
 	go func() {
-		io.Copy(io.MultiWriter(os.Stdout, logFile), receiver.stdout)
-	}()
-	go func() {
-		io.Copy(io.MultiWriter(os.Stderr, logFile), stderr)
-	}()
-
-	// 等待子进程退出
-	if err := cmd.Wait(); err != nil {
-		log.Printf("Error waiting for command: %v\n", err)
-		if receiver.stdin != nil {
-			receiver.stdin.Close()
+		if err := cmd.Wait(); err != nil {
+			log.Printf("世界进程退出: %v", err)
 		}
-		if receiver.stdout != nil {
-			receiver.stdout.Close()
-		}
+		logFile.Close()
+		receiver.lock.Lock()
 		receiver.running.Store(false)
-	}
-	log.Println("process exit !!!")
-	receiver.running.Store(false)
+		close(receiver.done)
+		receiver.lock.Unlock()
+	}()
+	return nil
 }
 
-func (receiver *LevelInstance) Stop() {
+func (receiver *LevelInstance) Stop() error {
 	receiver.lock.Lock()
-	defer receiver.lock.Unlock()
-
-	if receiver.running.Load() == true {
-		err := receiver.Send("c_shutdown(true)")
-		if err != nil {
-			log.Println("stop game error", err)
-		} else {
-			receiver.running.Store(false)
-		}
+	if !receiver.running.Load() {
+		receiver.lock.Unlock()
+		return nil
+	}
+	done := receiver.done
+	_, err := io.WriteString(receiver.stdin, "c_shutdown(true)\n")
+	receiver.lock.Unlock()
+	if err != nil {
+		return err
+	}
+	select {
+	case <-done:
+		return nil
+	case <-time.After(60 * time.Second):
+		return fmt.Errorf("等待世界退出超时: %s", receiver.levelName)
 	}
 }
 
 func (receiver *LevelInstance) Send(cmd string) error {
-	// 向子进程写入命令
-	writer := bufio.NewWriter(receiver.stdin)
-	log.Println("cmd: ", cmd)
-	cmd = strings.Replace(cmd, "\\", "", -1)
-	input := cmd + "\n"
-	_, err := writer.WriteString(input)
-	if err != nil {
-		log.Printf("Error writing to stdin: %v\n", err)
-		return err
+	receiver.lock.Lock()
+	defer receiver.lock.Unlock()
+	if !receiver.running.Load() {
+		return fmt.Errorf("世界已停止: %s", receiver.levelName)
 	}
-	err = writer.Flush()
-	if err != nil {
-		return err
-	}
-	return nil
+	_, err := io.WriteString(receiver.stdin, strings.ReplaceAll(cmd, "\\", "")+"\n")
+	return err
+}
+
+func (receiver *LevelInstance) processID() int {
+	receiver.lock.Lock()
+	defer receiver.lock.Unlock()
+	return receiver.pid
 }
 
 func (receiver *LevelInstance) GetProcessMemInfo() float64 {
-	p, err := process.NewProcess(int32(receiver.pid))
+	p, err := process.NewProcess(int32(receiver.processID()))
 	if err != nil {
 		fmt.Println("Error getting process info:", err)
 		return 0
@@ -607,7 +582,7 @@ func (receiver *LevelInstance) GetProcessMemInfo() float64 {
 }
 
 func (receiver *LevelInstance) GetProcessCpuInfo() float64 {
-	p, err := process.NewProcess(int32(receiver.pid))
+	p, err := process.NewProcess(int32(receiver.processID()))
 	if err != nil {
 		fmt.Println("Error getting process info:", err)
 		return 0

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -106,28 +107,23 @@ func (p *LinuxProcess) launchLevel(clusterName, levelName string) error {
 	return cmd.Run()
 }
 
-func (p *LinuxProcess) shutdownLevel(clusterName, levelName string) error {
-	ok, err := p.Status(clusterName, levelName)
+func (p *LinuxProcess) killLevel(clusterName, level string) error {
+	worlds, err := LinuxWorldProcesses(clusterName)
 	if err != nil {
 		return err
 	}
+	world, ok := worlds[level]
 	if !ok {
 		return nil
 	}
-	shell := "screen -S \"" + p.SessionName(clusterName, levelName) + "\" -p 0 -X stuff \"c_shutdown(true)\\n\""
-	log.Println("正在shutdown世界", "cluster: ", clusterName, "level: ", levelName, "command: ", shell)
-	_, err = shellUtils.Shell(shell)
-	return err
-}
-
-func (p *LinuxProcess) killLevel(clusterName, level string) error {
-
-	if ok, err := p.Status(clusterName, level); err != nil || !ok {
+	process, err := os.FindProcess(world.pid)
+	if err != nil {
+		return err
+	}
+	defer process.Release()
+	if err = process.Kill(); errors.Is(err, os.ErrProcessDone) {
 		return nil
 	}
-	cmd := " ps -ef | grep -v grep | grep -v tail |grep '" + clusterName + "'|grep " + level + " |sed -n '1P'|awk '{print $2}' |xargs kill -9"
-	log.Println("正在kill世界", "cluster: ", clusterName, "level: ", level, "command: ", cmd)
-	_, err := shellUtils.Shell(cmd)
 	return err
 }
 
@@ -139,26 +135,31 @@ func (p *LinuxProcess) Stop(clusterName, levelName string) error {
 
 // stop 内部实现，不加锁，供 Start 等方法内部调用
 func (p *LinuxProcess) stop(clusterName, levelName string) error {
-	p.shutdownLevel(clusterName, levelName)
-	time.Sleep(3 * time.Second)
-
-	if ok, err := p.Status(clusterName, levelName); err == nil && ok {
-		var i uint8 = 1
-		for {
-			if ok, err := p.Status(clusterName, levelName); err == nil && ok {
-				break
-			}
-			p.shutdownLevel(clusterName, levelName)
-			log.Println("正在第", i, "次stop世界", "cluster: ", clusterName, "level: ", levelName)
-			time.Sleep(1 * time.Second)
-			i++
-			if i > 3 {
-				break
-			}
+	running, err := p.Status(clusterName, levelName)
+	if err != nil || !running {
+		return err
+	}
+	if err = p.Command(clusterName, levelName, "c_shutdown(true)"); err != nil {
+		return err
+	}
+	for i := 0; i < 6; i++ {
+		time.Sleep(time.Second)
+		running, err = p.Status(clusterName, levelName)
+		if err != nil || !running {
+			return err
 		}
 	}
-	log.Println("使用kill命令强制结束世界", "cluster: ", clusterName, "level: ", levelName)
-	return p.killLevel(clusterName, levelName)
+	if err := p.killLevel(clusterName, levelName); err != nil {
+		return err
+	}
+	for i := 0; i < 10; i++ {
+		time.Sleep(100 * time.Millisecond)
+		running, err = p.Status(clusterName, levelName)
+		if err != nil || !running {
+			return err
+		}
+	}
+	return fmt.Errorf("等待世界退出超时: %s", levelName)
 }
 
 func (p *LinuxProcess) StartAll(clusterName string) error {
@@ -185,7 +186,7 @@ func (p *LinuxProcess) StartAll(clusterName string) error {
 	for i := range config.LevelList {
 		go func(i int) {
 			defer func() {
-				wg.Done()
+				defer wg.Done()
 				if r := recover(); r != nil {
 					log.Println(r)
 					errorsByLevel[i] = fmt.Errorf("启动世界异常：%v", r)
@@ -202,7 +203,7 @@ func (p *LinuxProcess) StartAll(clusterName string) error {
 	}
 	ClearScreen()
 	wg.Wait()
-	return errors.Join(errorsByLevel...)
+	return startAllResult(config.LevelList, errorsByLevel)
 }
 
 func (p *LinuxProcess) StopAll(clusterName string) error {
@@ -215,37 +216,35 @@ func (p *LinuxProcess) StopAll(clusterName string) error {
 func (p *LinuxProcess) stopAll(clusterName string) error {
 	config, err := p.levelConfigUtils.GetLevelConfig(clusterName)
 	if err != nil {
-		log.Panicln(err)
+		return err
+	}
+	worlds, err := LinuxWorldProcesses(clusterName)
+	if err != nil {
+		return err
 	}
 	var wg sync.WaitGroup
-	wg.Add(len(config.LevelList))
-	for i := range config.LevelList {
-		go func(i int) {
-			defer func() {
-				wg.Done()
-				if r := recover(); r != nil {
-					log.Println(r)
-				}
-			}()
-			levelName := config.LevelList[i].File
-			err := p.stop(clusterName, levelName)
-			if err != nil {
-				return
-			}
-		}(i)
+	failures := make([]error, len(config.LevelList))
+	for i, item := range config.LevelList {
+		if _, ok := worlds[item.File]; !ok {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			failures[i] = p.stop(clusterName, item.File)
+		}()
 	}
 	wg.Wait()
-	return nil
+	return errors.Join(failures...)
 }
 
 func (p *LinuxProcess) Status(clusterName, levelName string) (bool, error) {
-	cmd := " ps -ef | grep -v grep | grep -v tail |grep '" + clusterName + "'|grep " + levelName + " |sed -n '1P'|awk '{print $2}' "
-	result, err := shellUtils.Shell(cmd)
+	worlds, err := LinuxWorldProcesses(clusterName)
 	if err != nil {
-		return false, nil
+		return false, err
 	}
-	res := strings.Split(result, "\n")[0]
-	return res != "", nil
+	_, running := worlds[levelName]
+	return running, nil
 }
 
 func (p *LinuxProcess) Command(clusterName, levelName, command string) error {

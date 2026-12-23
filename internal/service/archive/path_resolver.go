@@ -13,12 +13,57 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
+// RestartJournal is runtime state of one live save and is never restored.
+const RestartJournal = ".dst-admin-restarts.json"
+
 type PathResolver struct {
-	homePath  string
-	dstConfig dstConfig.Config
+	// ArchiveMu guards live archive changes, including operations that initialize missing files.
+	ArchiveMu   sync.Mutex
+	replacement atomic.Uint64
+	homePath    string
+	dstConfig   dstConfig.Config
+}
+
+// Called under ArchiveMu. An unsuccessful attempt that leaves the original
+// archive intact must also preserve its stop flags and pending observations.
+func (r *PathResolver) BeginReplacement() func(changed bool) {
+	previous := r.replacement.Load()
+	r.replacement.Store(previous + 1)
+	return func(changed bool) {
+		if changed {
+			r.replacement.Store(previous + 2)
+		} else {
+			r.replacement.Store(previous)
+		}
+	}
+}
+
+// ArchiveGeneration identifies the save shown to a panel client.
+func (r *PathResolver) ArchiveGeneration() uint64 {
+	return r.replacement.Load()
+}
+
+// Never replay a queued edit against a different save after restoration.
+func (r *PathResolver) LockEdit() error {
+	return r.LockGeneration(r.ArchiveGeneration())
+}
+
+// LockGeneration checks the snapshot captured by the caller before doing any work.
+func (r *PathResolver) LockGeneration(version uint64) error {
+	if version%2 != 0 {
+		return errors.New("正在替换存档，请稍后刷新重试")
+	}
+	r.ArchiveMu.Lock()
+	if version != r.replacement.Load() {
+		r.ArchiveMu.Unlock()
+		return errors.New("存档已变更，请刷新后重试")
+	}
+	return nil
 }
 
 func NewPathResolver(dstConfig dstConfig.Config) (*PathResolver, error) {
@@ -29,10 +74,26 @@ func NewPathResolver(dstConfig dstConfig.Config) (*PathResolver, error) {
 		home = "/root"
 	}
 
-	return &PathResolver{
+	r := &PathResolver{
 		homePath:  home,
 		dstConfig: dstConfig,
-	}, nil
+	}
+	// An old confirmation must not match the first archive after a panel
+	// restart. Keep the generation even and within JavaScript's safe integers.
+	r.replacement.Store(uint64(time.Now().UnixMilli()) * 2)
+	return r, nil
+}
+
+// CheckCluster verifies the request's cluster after waiting for ArchiveMu.
+func (r *PathResolver) CheckCluster(cluster string) error {
+	cfg, err := r.dstConfig.GetDstConfig(cluster)
+	if err != nil {
+		return err
+	}
+	if cfg.Cluster != cluster {
+		return errors.New("集群已变更，请刷新后重试")
+	}
+	return nil
 }
 
 func (r *PathResolver) KleiBasePath(clusterName string) string {

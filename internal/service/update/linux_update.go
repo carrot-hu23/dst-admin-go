@@ -4,11 +4,15 @@ import (
 	"dst-admin-go/internal/pkg/utils/shellUtils"
 	"dst-admin-go/internal/service/dstConfig"
 	"dst-admin-go/internal/service/moddownload"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 )
+
+// ErrPostUpdateRepair means SteamCMD completed but the launch prerequisite failed.
+var ErrPostUpdateRepair = errors.New("游戏已更新，但模组下载自动修复失败")
 
 type LinuxUpdate struct {
 	dstConfig dstConfig.Config
@@ -38,7 +42,9 @@ func (u LinuxUpdate) Update(clusterName string) error {
 	}
 
 	log.Println("更新游戏失败，清理 Steam 下载缓存后重试一次", "cluster: ", clusterName, "error: ", err)
-	cleanupSteamDownloadCache(config)
+	if err := cleanupSteamDownloadCache(config); err != nil {
+		return err
+	}
 	_, retryErr := shellUtils.Shell(updateCommand)
 	if retryErr != nil {
 		return retryErr
@@ -48,24 +54,24 @@ func (u LinuxUpdate) Update(clusterName string) error {
 
 func (u LinuxUpdate) repairAfterUpdate(clusterName string) error {
 	if err := u.repair.Ensure(clusterName); err != nil {
-		return fmt.Errorf("游戏已更新，但模组下载自动修复失败: %w", err)
+		return fmt.Errorf("%w: %w", ErrPostUpdateRepair, err)
 	}
 	return nil
 }
 
-func cleanupSteamDownloadCache(config dstConfig.DstConfig) {
-	dstInstallDir := config.Force_install_dir
-	if config.Beta == 1 {
-		dstInstallDir += "-beta"
+func cleanupSteamDownloadCache(config dstConfig.DstConfig) error {
+	dir := config.InstallDir()
+	if !filepath.IsAbs(dir) || filepath.Dir(filepath.Clean(dir)) == filepath.Clean(dir) {
+		return fmt.Errorf("无效的游戏安装目录")
 	}
-	paths := []string{
-		filepath.Join(dstInstallDir, "steamapps", "downloading"),
-		filepath.Join(dstInstallDir, "steamapps", "temp"),
-		filepath.Join(dstInstallDir, "steamapps", "appmanifest_343050.acf"),
-	}
-	for _, path := range paths {
-		if err := os.RemoveAll(path); err != nil {
-			log.Println("清理 Steam 下载缓存失败", "path: ", path, "error: ", err)
+	steam := filepath.Join(dir, "steamapps")
+	for _, part := range []string{"downloading", "temp"} {
+		if err := os.RemoveAll(filepath.Join(steam, part, "343050")); err != nil {
+			return err
 		}
 	}
+	if err := os.Remove(filepath.Join(steam, "appmanifest_343050.acf")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }

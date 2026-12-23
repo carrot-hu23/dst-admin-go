@@ -11,10 +11,10 @@ import (
 )
 
 type UpdateHandler struct {
-	updateService update.Update
+	updateService *update.Service
 }
 
-func NewUpdateHandler(update update.Update) *UpdateHandler {
+func NewUpdateHandler(update *update.Service) *UpdateHandler {
 	return &UpdateHandler{
 		updateService: update,
 	}
@@ -34,7 +34,12 @@ func (h *UpdateHandler) Update(ctx *gin.Context) {
 
 	clusterName := context.GetClusterName(ctx)
 
-	err := h.updateService.Update(clusterName)
+	clean := ctx.DefaultQuery("isDelete", "false")
+	if clean != "true" && clean != "false" {
+		response.FailWithMessage("isDelete 必须为布尔值", ctx)
+		return
+	}
+	err := h.updateService.UpdateWithCleanup(clusterName, clean == "true")
 	if err != nil {
 		log.Println("更新游戏失败: ", err)
 		ctx.JSON(http.StatusOK, response.Response{Code: 500, Msg: err.Error()})

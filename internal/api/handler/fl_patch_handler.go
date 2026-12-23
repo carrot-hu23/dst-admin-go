@@ -8,14 +8,18 @@ import (
 
 	"dst-admin-go/internal/pkg/context"
 	"dst-admin-go/internal/pkg/response"
+	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/flpatch"
 	"github.com/gin-gonic/gin"
 )
 
-type FlPatchHandler struct{ service *flpatch.Service }
+type FlPatchHandler struct {
+	service *flpatch.Service
+	archive *archive.PathResolver
+}
 
-func NewFlPatchHandler(service *flpatch.Service) *FlPatchHandler {
-	return &FlPatchHandler{service: service}
+func NewFlPatchHandler(service *flpatch.Service, resolver *archive.PathResolver) *FlPatchHandler {
+	return &FlPatchHandler{service: service, archive: resolver}
 }
 func (h *FlPatchHandler) RegisterRoute(router *gin.RouterGroup) {
 	router.GET("/api/fl-patch", h.Status)
@@ -44,6 +48,12 @@ func (h *FlPatchHandler) SetEnabled(c *gin.Context) {
 		patchReply(c, nil, fmt.Errorf("enabled 必须是布尔值"))
 		return
 	}
+	// SetEnabled reads and rewrites the whole dst_config, including archive paths.
+	if err := h.archive.LockEdit(); err != nil {
+		patchReply(c, nil, err)
+		return
+	}
+	defer h.archive.ArchiveMu.Unlock()
 	patchReply(c, nil, h.service.SetEnabled(context.GetClusterName(c), *body.Enabled))
 }
 func (h *FlPatchHandler) SaveConfig(c *gin.Context) {

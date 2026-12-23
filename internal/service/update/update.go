@@ -45,15 +45,6 @@ func GetBaseUpdateCmd(cluster dstConfig.DstConfig) string {
 	return baseCmd
 }
 
-func WindowUpdateCommand(cluster dstConfig.DstConfig) (string, error) {
-	steamCmdPath := cluster.Steamcmd
-	baseCmd := GetBaseUpdateCmd(cluster)
-
-	var cmd string
-	cmd = fmt.Sprintf("cd /d %s && Start steamcmd.exe %s", steamCmdPath, baseCmd)
-	return cmd, nil
-}
-
 func LinuxUpdateCommand(cluster dstConfig.DstConfig) (string, error) {
 	steamCmdPath := cluster.Steamcmd
 	baseCmd := GetBaseUpdateCmd(cluster)

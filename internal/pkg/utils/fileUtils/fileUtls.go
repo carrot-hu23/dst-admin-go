@@ -288,15 +288,15 @@ func CreateFileIfNotExists(path string) error {
 		return err
 	}
 
-	// 创建文件
-	_, err = os.Create(path)
+	// A concurrent initializer may have created the file after Stat.
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0666)
+	if os.IsExist(err) {
+		return nil
+	}
 	if err != nil {
-		// 创建文件失败，返回错误信息
 		return err
 	}
-
-	// 创建成功，返回 nil
-	return nil
+	return file.Close()
 }
 
 func CreateDirIfNotExists(filepath string) {

@@ -5,27 +5,33 @@ import (
 	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/dstConfig"
-	"dst-admin-go/internal/service/game"
-	"dst-admin-go/internal/service/gameConfig"
 	"dst-admin-go/internal/service/levelConfig"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
-
-	"github.com/go-ini/ini"
 )
+
+type worldProcess interface {
+	StopLocked(cluster, level string) error
+	Status(cluster, level string) (bool, error)
+}
 
 // LevelService 关卡服务结构体
 type LevelService struct {
-	gameProcess      game.Process
+	gameProcess      worldProcess
 	dstConfig        dstConfig.Config
 	resolver         *archive.PathResolver
 	levelConfigUtils *levelConfig.LevelConfigUtils
 }
 
 // NewLevelService 创建关卡服务实例
-func NewLevelService(gameProcess game.Process, dstConfig dstConfig.Config, resolver *archive.PathResolver, levelConfigUtils *levelConfig.LevelConfigUtils) *LevelService {
+func NewLevelService(gameProcess worldProcess, dstConfig dstConfig.Config, resolver *archive.PathResolver, levelConfigUtils *levelConfig.LevelConfigUtils) *LevelService {
 	return &LevelService{
 		gameProcess:      gameProcess,
 		dstConfig:        dstConfig,
@@ -34,88 +40,47 @@ func NewLevelService(gameProcess game.Process, dstConfig dstConfig.Config, resol
 	}
 }
 
-// GetLevelList 获取关卡列表
-func (l *LevelService) GetLevelList(clusterName string) []levelConfig.LevelInfo {
-	config, err := l.levelConfigUtils.GetLevelConfig(clusterName)
-	if err != nil {
-		return []levelConfig.LevelInfo{}
-	}
-	var levels []levelConfig.LevelInfo
-	if len(config.LevelList) == 0 {
-		masterLevelPath := filepath.Join(l.resolver.ClusterPath(clusterName), "Master")
-		if !fileUtils.Exists(masterLevelPath) {
-			master := levelConfig.LevelInfo{
-				IsMaster:          true,
-				LevelName:         "Forest",
-				Uuid:              "Master",
-				Leveldataoverride: "return {}",
-				Modoverrides:      "return {}",
-				ServerIni:         levelConfig.NewMasterServerIni(),
-			}
-			l.initLevel(filepath.Join(l.resolver.ClusterPath(clusterName), "Master"), &master)
-			levels = append([]levelConfig.LevelInfo{}, master)
-			config.LevelList = append(config.LevelList, levelConfig.Item{
-				Name: "Forest",
-				File: "Master",
-			})
-			err = l.levelConfigUtils.SaveLevelConfig(clusterName, config)
-			if err != nil {
-				log.Println(err)
-			}
-			return levels
-		} else {
-			// 读取现有的 Master 世界配置
-			master := l.GetLevel(clusterName, "Master")
-			levels = append([]levelConfig.LevelInfo{}, master)
-			config.LevelList = append(config.LevelList, levelConfig.Item{
-				Name: "Forest",
-				File: "Master",
-			})
-			cavesLevelPath := filepath.Join(l.resolver.ClusterPath(clusterName), "Caves")
-			if fileUtils.Exists(cavesLevelPath) {
-				config.LevelList = append(config.LevelList, levelConfig.Item{
-					Name: "Caves",
-					File: "Caves",
-				})
-				caves := l.GetLevel(clusterName, "Caves")
-				levels = append(levels, caves)
-			}
-			err = l.levelConfigUtils.SaveLevelConfig(clusterName, config)
-			if err != nil {
-				log.Println(err)
-			}
-			return levels
-		}
-	}
-	for i := range config.LevelList {
-		level1 := levelConfig.LevelInfo{}
-		level1.LevelName = config.LevelList[i].Name
-		level1.Uuid = config.LevelList[i].File
-		level1.RunVersion = config.LevelList[i].RunVersion
-		world := l.GetLevel(clusterName, config.LevelList[i].File)
-		level1.Leveldataoverride = world.Leveldataoverride
-		level1.Modoverrides = world.Modoverrides
-		level1.ServerIni = world.ServerIni
-		levels = append(levels, level1)
-	}
-	return levels
+func (l *LevelService) ArchiveGeneration() uint64 {
+	return l.resolver.ArchiveGeneration()
 }
 
-// GetLevel 获取单个关卡配置
-func (l *LevelService) GetLevel(clusterName string, levelName string) levelConfig.LevelInfo {
-	levelFolderPath := filepath.Join(l.resolver.ClusterPath(clusterName), levelName)
-	config, _ := l.levelConfigUtils.GetLevelConfig(clusterName)
-	name := ""
-	for _, item := range config.LevelList {
-		if item.File == levelName {
-			name = item.Name
-		}
+// LevelSnapshot reads the list and its archive generation under the same lock.
+func (l *LevelService) LevelSnapshot(clusterName string, statusOnly bool) ([]levelConfig.LevelInfo, uint64, error) {
+	l.resolver.ArchiveMu.Lock()
+	defer l.resolver.ArchiveMu.Unlock()
+	if err := l.resolver.CheckCluster(clusterName); err != nil {
+		return nil, 0, err
 	}
+	config, err := l.levelConfigUtils.GetLevelConfig(clusterName)
+	if err != nil {
+		return nil, 0, err
+	}
+	levels := make([]levelConfig.LevelInfo, 0, len(config.LevelList))
+	for _, item := range config.LevelList {
+		world, err := l.getLevel(clusterName, item.File)
+		if err != nil {
+			if !statusOnly {
+				return nil, 0, fmt.Errorf("%s: %w", item.File, err)
+			}
+			// Broken configuration must not hide the process or disable stopping it.
+			world = levelConfig.LevelInfo{Uuid: item.File, IsMaster: item.File == "Master"}
+		}
+		world.LevelName = item.Name
+		world.RunVersion = item.RunVersion
+		levels = append(levels, world)
+	}
+	return levels, l.resolver.ArchiveGeneration(), nil
+}
 
+func (l *LevelService) getLevel(clusterName string, levelName string) (levelConfig.LevelInfo, error) {
+	levelFolderPath := filepath.Join(l.resolver.ClusterPath(clusterName), levelName)
 	// 读取 leveldataoverride.lua
 	lPath := filepath.Join(levelFolderPath, "leveldataoverride.lua")
 	leveldataoverride, err := fileUtils.ReadFile(lPath)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			return levelConfig.LevelInfo{}, err
+		}
 		leveldataoverride = "return {}"
 	}
 
@@ -123,179 +88,196 @@ func (l *LevelService) GetLevel(clusterName string, levelName string) levelConfi
 	mPath := filepath.Join(levelFolderPath, "modoverrides.lua")
 	modoverrides, err := fileUtils.ReadFile(mPath)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			return levelConfig.LevelInfo{}, err
+		}
 		modoverrides = "return {}"
 	}
 
 	// 读取 server.ini
 	sPath := filepath.Join(levelFolderPath, "server.ini")
-	serverIni := l.GetServerIni(sPath, levelName == "Master")
+	serverIni, err := levelConfig.ReadServerIni(sPath, levelName == "Master")
+	if err != nil {
+		return levelConfig.LevelInfo{}, err
+	}
 
 	return levelConfig.LevelInfo{
 		IsMaster:          levelName == "Master",
-		LevelName:         name,
+		LevelName:         levelName,
 		Uuid:              levelName,
 		Leveldataoverride: leveldataoverride,
 		Modoverrides:      modoverrides,
 		ServerIni:         serverIni,
-	}
+	}, nil
 }
 
-func (l *LevelService) GetServerIni(filepath string, isMaster bool) levelConfig.ServerIni {
-	fileUtils.CreateFileIfNotExists(filepath)
-	var serverPortDefault uint = 10998
-	idDefault := 10010
-
-	if isMaster {
-		serverPortDefault = 10999
-		idDefault = 10000
+func (l *LevelService) UpdateLevels(clusterName string, levels []levelConfig.LevelInfo, generation uint64) error {
+	if err := l.resolver.LockGeneration(generation); err != nil {
+		return err
 	}
-
-	serverIni := levelConfig.NewCavesServerIni()
-	// 加载 INI 文件
-	cfg, err := ini.Load(filepath)
+	defer l.resolver.ArchiveMu.Unlock()
+	if err := l.resolver.CheckCluster(clusterName); err != nil {
+		return err
+	}
+	config, err := l.levelConfigUtils.GetLevelConfig(clusterName)
 	if err != nil {
-		return serverIni
+		return err
 	}
-
-	// [NETWORK]
-	NETWORK := cfg.Section("NETWORK")
-
-	serverIni.ServerPort = NETWORK.Key("server_port").MustUint(serverPortDefault)
-
-	// [SHARD]
-	SHARD := cfg.Section("SHARD")
-
-	serverIni.IsMaster = SHARD.Key("is_master").MustBool(isMaster)
-	serverIni.Name = SHARD.Key("name").String()
-	serverIni.Id = SHARD.Key("id").MustUint(uint(idDefault))
-
-	// [ACCOUNT]
-	ACCOUNT := cfg.Section("ACCOUNT")
-	serverIni.EncodeUserPath = ACCOUNT.Key("encode_user_path").MustBool(true)
-
-	// [STEAM]
-	STEAM := cfg.Section("STEAM")
-
-	serverIni.AuthenticationPort = STEAM.Key("authentication_port").MustUint(8766)
-	serverIni.MasterServerPort = STEAM.Key("master_server_port").MustUint(27016)
-
-	return serverIni
-}
-
-// UpdateLevels 更新多个关卡配置
-func (l *LevelService) UpdateLevels(clusterName string, levels []levelConfig.LevelInfo) error {
+	indices := map[string]int{}
+	for i, item := range config.LevelList {
+		indices[item.File] = i
+	}
+	for _, world := range levels {
+		if _, ok := indices[world.Uuid]; !ok || world.Uuid == "" {
+			return fmt.Errorf("世界不存在: %s", world.Uuid)
+		}
+	}
+	dst, err := l.dstConfig.GetDstConfig(clusterName)
+	if err != nil {
+		return err
+	}
+	var batch fileUtils.Batch
+	defer batch.Cleanup()
+	var mods strings.Builder
+	seen := map[string]bool{}
 	for i := range levels {
-		config, _ := l.dstConfig.GetDstConfig(clusterName)
-		dstUtils.DedicatedServerModsSetup(config, levels[i].Modoverrides)
-		err := l.UpdateLevel(clusterName, &levels[i])
-		if err != nil {
+		world := &levels[i]
+		if seen[world.Uuid] {
+			return fmt.Errorf("世界重复: %s", world.Uuid)
+		}
+		seen[world.Uuid] = true
+		if err := levelConfig.StageLevel(&batch, l.resolver.LevelPath(clusterName, world.Uuid), world); err != nil {
+			return err
+		}
+		mods.WriteString(world.Modoverrides)
+		mods.WriteByte('\n')
+		config.LevelList[indices[world.Uuid]].Name = world.LevelName
+	}
+	if len(dstUtils.WorkshopIds(mods.String())) > 0 {
+		if err := dstUtils.StageModsSetup(&batch, dst, mods.String()); err != nil {
 			return err
 		}
 	}
-
-	return nil
-}
-
-// UpdateLevel 更新单个关卡配置
-func (l *LevelService) UpdateLevel(clusterName string, level *levelConfig.LevelInfo) error {
-	levelFolderPath := filepath.Join(l.resolver.ClusterPath(clusterName), level.Uuid)
-	fileUtils.CreateDirIfNotExists(levelFolderPath)
-	l.initLevel(levelFolderPath, level)
-
-	// 记录level.json 文件
-	levelConfig, err := l.levelConfigUtils.GetLevelConfig(clusterName)
+	data, err := json.Marshal(config)
 	if err != nil {
 		return err
 	}
-	for i := range levelConfig.LevelList {
-		if level.Uuid == levelConfig.LevelList[i].File {
-			levelConfig.LevelList[i].Name = level.LevelName
-			// 更新世界配置
-			l.initLevel(levelFolderPath, level)
-			break
-		}
+	if err = batch.Stage(filepath.Join(l.resolver.ClusterPath(clusterName), "level.json"), data); err != nil {
+		return err
 	}
-	err = l.levelConfigUtils.SaveLevelConfig(clusterName, levelConfig)
-	return err
+	return batch.Commit()
 }
 
-// CreateLevel 创建新关卡
-func (l *LevelService) CreateLevel(clusterName string, level *levelConfig.LevelInfo) error {
-	uuid := ""
-	if level.Uuid == "" {
-		uuid = l.generateUUID()
-	} else {
-		uuid = level.Uuid
+func (l *LevelService) CreateLevel(clusterName string, world *levelConfig.LevelInfo, generation uint64) error {
+	if err := l.resolver.LockGeneration(generation); err != nil {
+		return err
 	}
-	levelFolderPath := filepath.Join(l.resolver.ClusterPath(clusterName), uuid)
-	fileUtils.CreateDirIfNotExists(levelFolderPath)
-	l.initLevel(levelFolderPath, level)
-
-	// 记录level.json 文件
+	defer l.resolver.ArchiveMu.Unlock()
+	if err := l.resolver.CheckCluster(clusterName); err != nil {
+		return err
+	}
 	config, err := l.levelConfigUtils.GetLevelConfig(clusterName)
 	if err != nil {
 		return err
 	}
-	config.LevelList = append(config.LevelList, levelConfig.Item{Name: level.LevelName, File: uuid})
-	err = l.levelConfigUtils.SaveLevelConfig(clusterName, config)
-	if err != nil {
-		err := fileUtils.DeleteFile(filepath.Join(l.resolver.ClusterPath(clusterName), uuid))
-		return err
+	if world.Uuid == "" {
+		world.Uuid = l.generateUUID()
 	}
-	level.Uuid = uuid
-	return nil
-}
-
-// DeleteLevel 删除关卡
-func (l *LevelService) DeleteLevel(clusterName string, levelName string) error {
-	// 停止关卡服务
-	l.gameProcess.Stop(clusterName, levelName)
-
-	// 删除关卡目录
-	err := fileUtils.DeleteDir(filepath.Join(l.resolver.ClusterPath(clusterName), levelName))
-	if err != nil {
-		return err
-	}
-
-	// 删除 json 文件中的记录
-	config, err := l.levelConfigUtils.GetLevelConfig(clusterName)
-	if err != nil {
-		log.Panicln("删除文件失败")
-	}
-	newLevelsConfig := levelConfig.LevelConfig{}
-	for i := range config.LevelList {
-		if config.LevelList[i].File != levelName {
-			newLevelsConfig.LevelList = append(newLevelsConfig.LevelList, config.LevelList[i])
+	for _, item := range config.LevelList {
+		if item.File == world.Uuid {
+			return fmt.Errorf("世界已存在: %s", world.Uuid)
 		}
 	}
-	err = l.levelConfigUtils.SaveLevelConfig(clusterName, &newLevelsConfig)
-
-	// TODO 同时删除定时任务和自动维护
-
+	dir := l.resolver.LevelPath(clusterName, world.Uuid)
+	if err = os.Mkdir(dir, 0755); err != nil {
+		return err
+	}
+	if err = levelConfig.WriteLevel(dir, world); err == nil {
+		config.LevelList = append(config.LevelList, levelConfig.Item{Name: world.LevelName, File: world.Uuid})
+		err = l.levelConfigUtils.SaveLevelConfig(clusterName, config)
+	}
+	if err != nil { // Only discard the new configuration files we just created.
+		for _, name := range []string{"leveldataoverride.lua", "modoverrides.lua", "server.ini"} {
+			os.Remove(filepath.Join(dir, name))
+		}
+		os.Remove(dir)
+	}
 	return err
 }
 
-// initLevel 初始化关卡文件
-func (l *LevelService) initLevel(levelFolderPath string, level *levelConfig.LevelInfo) {
-
-	lPath := filepath.Join(levelFolderPath, "leveldataoverride.lua")
-	mPath := filepath.Join(levelFolderPath, "modoverrides.lua")
-	sPath := filepath.Join(levelFolderPath, "server.ini")
-
-	fileUtils.CreateFileIfNotExists(lPath)
-	fileUtils.CreateFileIfNotExists(mPath)
-	fileUtils.CreateFileIfNotExists(sPath)
-
-	fileUtils.WriterTXT(lPath, level.Leveldataoverride)
-	fileUtils.WriterTXT(mPath, level.Modoverrides)
-	serverBuf := l.ParseTemplate(level.ServerIni)
-	fileUtils.WriterTXT(sPath, serverBuf)
-}
-
-// ParseTemplate 解析服务器配置模板
-func (l *LevelService) ParseTemplate(serverIni levelConfig.ServerIni) string {
-	// 使用 gameConfig 中的 ParseTemplate 方法
-	return dstUtils.ParseTemplate(gameConfig.ServerIniTemplate, serverIni)
+func (l *LevelService) DeleteLevel(clusterName string, levelName string, generation uint64) error {
+	if levelName == "" || levelName == "Master" {
+		return errors.New("不能删除主世界或空目录")
+	}
+	// Keep the verified archive locked through stop, recheck and removal.
+	if err := l.resolver.LockGeneration(generation); err != nil {
+		return err
+	}
+	defer l.resolver.ArchiveMu.Unlock()
+	if err := l.resolver.CheckCluster(clusterName); err != nil {
+		return err
+	}
+	lookup := func() (*levelConfig.LevelConfig, int, os.FileInfo, error) {
+		cfg, err := l.levelConfigUtils.GetLevelConfig(clusterName)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		for i, item := range cfg.LevelList {
+			if item.File == levelName {
+				info, err := os.Lstat(l.resolver.LevelPath(clusterName, levelName))
+				if err != nil {
+					return nil, 0, nil, err
+				}
+				if !info.IsDir() {
+					return nil, 0, nil, errors.New("无效的世界目录")
+				}
+				return cfg, i, info, nil
+			}
+		}
+		return nil, 0, nil, fmt.Errorf("世界不存在: %s", levelName)
+	}
+	_, _, before, err := lookup()
+	if err != nil {
+		return err
+	}
+	if err = l.gameProcess.StopLocked(clusterName, levelName); err != nil {
+		return err
+	}
+	config, i, now, err := lookup()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(before, now) {
+		return errors.New("世界目录已变更，请刷新后重试")
+	}
+	running, err := l.gameProcess.Status(clusterName, levelName)
+	if err != nil {
+		return err
+	}
+	if running {
+		return errors.New("世界仍在运行，请稍后重试")
+	}
+	dir := l.resolver.LevelPath(clusterName, levelName)
+	work, err := os.MkdirTemp(filepath.Dir(filepath.Dir(dir)), ".delete-world-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(work)
+	old := filepath.Join(work, "original")
+	if err = os.Rename(dir, old); err != nil {
+		return err
+	}
+	config.LevelList = append(config.LevelList[:i], config.LevelList[i+1:]...)
+	if err = l.levelConfigUtils.SaveLevelConfig(clusterName, config); err != nil {
+		if rollback := os.Rename(old, dir); rollback != nil {
+			return fmt.Errorf("回滚失败，世界保留在 %s: %w", old, errors.Join(err, rollback))
+		}
+		return err
+	}
+	if err = os.RemoveAll(old); err != nil {
+		log.Printf("世界已删除，清理临时目录失败: %v", err)
+	}
+	return nil
 }
 
 // generateUUID 生成 UUID

@@ -4,7 +4,7 @@ import (
 	"dst-admin-go/internal/pkg/context"
 	"dst-admin-go/internal/pkg/response"
 	"dst-admin-go/internal/service/gameConfig"
-	"log"
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -25,10 +25,17 @@ func (p *GameConfigHandler) RegisterRoute(router *gin.RouterGroup) {
 	router.POST("/api/game/8level/clusterIni", p.SaveClusterIni)
 	router.GET("/api/game/8level/adminilist", p.GetAdminList)
 	router.POST("/api/game/8level/adminilist", p.SaveAdminList)
+	router.PUT("/api/game/8level/adminilist", p.SaveAdminList)
+	router.DELETE("/api/game/8level/adminilist", p.SaveAdminList)
 	router.GET("/api/game/8level/blacklist", p.GetBlackList)
 	router.POST("/api/game/8level/blacklist", p.SaveBlackList)
+	router.PUT("/api/game/8level/blacklist", p.SaveBlackList)
+	router.DELETE("/api/game/8level/blacklist", p.SaveBlackList)
+	router.POST("/api/game/player/blacklist", p.SaveBlackList)
 	router.GET("/api/game/8level/whitelist", p.GetWhithList)
 	router.POST("/api/game/8level/whitelist", p.SaveWhithList)
+	router.PUT("/api/game/8level/whitelist", p.SaveWhithList)
+	router.DELETE("/api/game/8level/whitelist", p.SaveWhithList)
 
 	router.GET("/api/game/config", p.GetConfig)
 	router.POST("/api/game/config", p.SaveConfig)
@@ -41,8 +48,9 @@ func (p *GameConfigHandler) RegisterRoute(router *gin.RouterGroup) {
 // @Accept json
 // @Produce json
 // @Success 200 {object} response.Response{data=gameConfig.ClusterIniConfig}
-// @Router /api/game/config/clusterIni [get]
+// @Router /api/game/8level/clusterIni [get]
 func (p *GameConfigHandler) GetClusterIni(ctx *gin.Context) {
+	ctx.Header("Cache-Control", "no-store")
 	clusterName := context.GetClusterName(ctx)
 	config, err := p.gameConfig.GetClusterIniConfig(clusterName)
 	if err != nil {
@@ -68,7 +76,7 @@ func (p *GameConfigHandler) GetClusterIni(ctx *gin.Context) {
 // @Produce json
 // @Param config body gameConfig.ClusterIniConfig true "cluster.ini 配置"
 // @Success 200 {object} response.Response
-// @Router /api/game/config/clusterIni [post]
+// @Router /api/game/8level/clusterIni [post]
 func (p *GameConfigHandler) SaveClusterIni(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
 	var config gameConfig.ClusterIniConfig
@@ -80,13 +88,8 @@ func (p *GameConfigHandler) SaveClusterIni(ctx *gin.Context) {
 		})
 		return
 	}
-	err := p.gameConfig.SaveClusterIniConfig(clusterName, &config)
-	if err != nil {
-		ctx.JSON(500, response.Response{
-			Code: http.StatusInternalServerError,
-			Msg:  err.Error(),
-			Data: nil,
-		})
+	if err := p.gameConfig.SaveClusterIniConfig(clusterName, &config); err != nil {
+		response.FailWithMessage(err.Error(), ctx)
 		return
 	}
 	ctx.JSON(200, response.Response{
@@ -134,7 +137,8 @@ func (p *GameConfigHandler) GetAdminList(ctx *gin.Context) {
 func (p *GameConfigHandler) SaveAdminList(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
 	var payload struct {
-		List []string `json:"adminlist"`
+		Original []string `json:"original"`
+		List     []string `json:"adminlist"`
 	}
 	if err := ctx.ShouldBindJSON(&payload); err != nil {
 		ctx.JSON(400, response.Response{
@@ -144,7 +148,11 @@ func (p *GameConfigHandler) SaveAdminList(ctx *gin.Context) {
 		})
 		return
 	}
-	err := p.gameConfig.SaveAdminList(clusterName, payload.List)
+	err := p.gameConfig.SaveAdminList(clusterName, payload.List, ctx.Request.Method, payload.Original)
+	if errors.Is(err, gameConfig.ErrListChanged) {
+		ctx.JSON(200, response.Response{Code: 409, Msg: err.Error()})
+		return
+	}
 	if err != nil {
 		ctx.JSON(500, response.Response{
 			Code: http.StatusInternalServerError,
@@ -198,7 +206,8 @@ func (p *GameConfigHandler) GetBlackList(ctx *gin.Context) {
 func (p *GameConfigHandler) SaveBlackList(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
 	var payload struct {
-		List []string `json:"blacklist"`
+		Original []string `json:"original"`
+		List     []string `json:"blacklist"`
 	}
 	if err := ctx.ShouldBindJSON(&payload); err != nil {
 		ctx.JSON(400, response.Response{
@@ -208,7 +217,11 @@ func (p *GameConfigHandler) SaveBlackList(ctx *gin.Context) {
 		})
 		return
 	}
-	err := p.gameConfig.SaveBlackList(clusterName, payload.List)
+	err := p.gameConfig.SaveBlackList(clusterName, payload.List, ctx.Request.Method, payload.Original)
+	if errors.Is(err, gameConfig.ErrListChanged) {
+		ctx.JSON(200, response.Response{Code: 409, Msg: err.Error()})
+		return
+	}
 	if err != nil {
 		ctx.JSON(500, response.Response{
 			Code: http.StatusInternalServerError,
@@ -262,7 +275,8 @@ func (p *GameConfigHandler) GetWhithList(ctx *gin.Context) {
 func (p *GameConfigHandler) SaveWhithList(ctx *gin.Context) {
 	clusterName := context.GetClusterName(ctx)
 	var payload struct {
-		List []string `json:"whitelist"`
+		Original []string `json:"original"`
+		List     []string `json:"whitelist"`
 	}
 	if err := ctx.ShouldBindJSON(&payload); err != nil {
 		ctx.JSON(400, response.Response{
@@ -272,7 +286,11 @@ func (p *GameConfigHandler) SaveWhithList(ctx *gin.Context) {
 		})
 		return
 	}
-	err := p.gameConfig.SaveWhithList(clusterName, payload.List)
+	err := p.gameConfig.SaveWhithList(clusterName, payload.List, ctx.Request.Method, payload.Original)
+	if errors.Is(err, gameConfig.ErrListChanged) {
+		ctx.JSON(200, response.Response{Code: 409, Msg: err.Error()})
+		return
+	}
 	if err != nil {
 		ctx.JSON(500, response.Response{
 			Code: http.StatusInternalServerError,
@@ -298,6 +316,7 @@ func (p *GameConfigHandler) SaveWhithList(ctx *gin.Context) {
 // @Success 200 {object} response.Response{data=gameConfig.HomeConfigVO}
 // @Router /api/game/config [get]
 func (p *GameConfigHandler) GetConfig(ctx *gin.Context) {
+	ctx.Header("Cache-Control", "no-store")
 	clusterName := context.GetClusterName(ctx)
 	config, err := p.gameConfig.GetHomeConfig(clusterName)
 	if err != nil {
@@ -326,8 +345,10 @@ func (p *GameConfigHandler) SaveConfig(ctx *gin.Context) {
 		})
 		return
 	}
-	log.Println(config)
-	p.gameConfig.SaveConfig(clusterName, config)
+	if err := p.gameConfig.SaveConfig(clusterName, config); err != nil {
+		response.FailWithMessage(err.Error(), ctx)
+		return
+	}
 
 	ctx.JSON(http.StatusOK, response.Response{
 		Code: 200,

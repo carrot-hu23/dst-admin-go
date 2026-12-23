@@ -108,20 +108,19 @@ func (s *ScheduleService) AddJob(task *model.JobTask) error {
 // DeleteJob 删除定时任务
 func (s *ScheduleService) DeleteJob(jobID int) error {
 	entryID := cron.EntryID(jobID)
-	taskID, loaded := s.cache.LoadAndDelete(entryID)
+	taskID, loaded := s.cache.Load(entryID)
 
 	if !loaded {
 		log.Printf("未找到任务: %d", jobID)
 		return nil
 	}
 
-	s.cron.Remove(entryID)
-
-	// 从数据库删除
+	// Keep the running job visible and retryable if persistence fails.
 	if err := s.db.Delete(&model.JobTask{}, taskID.(uint)).Error; err != nil {
 		return err
 	}
-
+	s.cron.Remove(entryID)
+	s.cache.Delete(entryID)
 	return nil
 }
 
