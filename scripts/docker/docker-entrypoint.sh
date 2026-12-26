@@ -29,6 +29,21 @@ mkdir -p "$data_dir/mod"
 # cluster 名称。
 mkdir -p "$data_dir/DoNotStarveTogether/Cluster_1"
 
+# 把 SteamCMD 的客户端状态（depotcache/appinfo 等）持久化到 /app/data/Steam，
+# 通过软链接让 SteamCMD 默认的 $HOME/Steam（/root/Steam）落在这个持久化目录里。
+# 否则容器重建后 depotcache 丢失，而 /app/dst-dedicated-server 里的
+# appmanifest_343050.acf 还指向旧 build，更新时匿名账号请求旧清单会被 Steam
+# 拒绝（Failed to get manifest request code, 'Access Denied'）。
+steam_state_dir="$data_dir/Steam"
+mkdir -p "$steam_state_dir"
+if [ ! -L /root/Steam ]; then
+  if [ -d /root/Steam ]; then
+    cp -a /root/Steam/. "$steam_state_dir/" 2>/dev/null || true
+    rm -rf /root/Steam
+  fi
+  ln -s "$steam_state_dir" /root/Steam
+fi
+
 # 判断 steam_cmd_path 是否存在，不存在则创建
 if [ ! -d "$steam_cmd_path" ]; then
   mkdir -p "$steam_cmd_path"

@@ -35,7 +35,9 @@ func GetBaseUpdateCmd(cluster dstConfig.DstConfig) string {
 	steamCmdPath = filepath.Clean(steamCmdPath)
 
 	// 构建基本命令
-	baseCmd := "+login anonymous +force_install_dir %s +app_update 343050"
+	// 新版 SteamCMD 要求 +force_install_dir 必须在 +login 之前，否则会提示
+	// "Please use force_install_dir before logon!" 并以非零状态退出。
+	baseCmd := "+force_install_dir %s +login anonymous +app_update 343050"
 	if cluster.Beta == 1 {
 		baseCmd += " -beta updatebeta"
 	}
