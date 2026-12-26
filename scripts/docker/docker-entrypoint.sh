@@ -36,12 +36,18 @@ mkdir -p "$data_dir/DoNotStarveTogether/Cluster_1"
 # 拒绝（Failed to get manifest request code, 'Access Denied'）。
 steam_state_dir="$data_dir/Steam"
 mkdir -p "$steam_state_dir"
-if [ ! -L /root/Steam ]; then
+# 如果用户已经把 /root/Steam 单独挂载成 volume，就不再改动它。
+if [ ! -L /root/Steam ] && ! grep -qs ' /root/Steam ' /proc/mounts; then
   if [ -d /root/Steam ]; then
-    cp -a /root/Steam/. "$steam_state_dir/" 2>/dev/null || true
-    rm -rf /root/Steam
+    if cp -a /root/Steam/. "$steam_state_dir/" 2>/dev/null; then
+      rm -rf /root/Steam
+    else
+      echo "Warning: failed to migrate /root/Steam to $steam_state_dir, keep existing directory"
+    fi
   fi
-  ln -s "$steam_state_dir" /root/Steam
+  if [ ! -e /root/Steam ]; then
+    ln -s "$steam_state_dir" /root/Steam
+  fi
 fi
 
 # 判断 steam_cmd_path 是否存在，不存在则创建
