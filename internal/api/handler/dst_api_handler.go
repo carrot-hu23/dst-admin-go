@@ -2,12 +2,15 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -43,10 +46,139 @@ func NewDstHomeServerParam() *DstHomeServerParam {
 }
 
 type DstApiHandler struct {
+	adCache *dstAdCache
+}
+
+type dstAdCache struct {
+	mu         sync.Mutex
+	client     *http.Client
+	endpoint   string
+	now        func() time.Time
+	body       []byte
+	fetchedAt  time.Time
+	retryAfter time.Time
+	inflight   chan struct{}
+}
+
+func newDstAdCache(client *http.Client, endpoint string) *dstAdCache {
+	publicClient := *client
+	publicClient.Jar = nil
+	return &dstAdCache{
+		client:   &publicClient,
+		endpoint: endpoint,
+		now:      time.Now,
+	}
 }
 
 func NewDstApiHandler() *DstApiHandler {
-	return &DstApiHandler{}
+	return &DstApiHandler{
+		adCache: newDstAdCache(&http.Client{Timeout: 2 * time.Second},
+			"https://gitee.com/hhhuhu23/dst-static/raw/master/ad/ad.json"),
+	}
+}
+
+func (a *dstAdCache) get(ctx context.Context) ([]byte, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		now := a.now()
+		if a.body != nil && now.Sub(a.fetchedAt) >= 30*time.Minute {
+			a.body = nil
+		}
+		if a.body != nil && now.Sub(a.fetchedAt) < 5*time.Minute {
+			body := a.body
+			a.mu.Unlock()
+			return body, nil
+		}
+		if now.Before(a.retryAfter) {
+			body := a.body
+			a.mu.Unlock()
+			if body != nil {
+				return body, nil
+			}
+			return nil, fmt.Errorf("广告上游暂不可用")
+		}
+		done := a.inflight
+		if done == nil {
+			done = make(chan struct{})
+			a.inflight = done
+			go a.refresh(done)
+		}
+		a.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-done:
+		}
+	}
+}
+
+func (a *dstAdCache) refresh(done chan struct{}) {
+	body, err := a.fetch()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err == nil {
+		a.body = body
+		a.fetchedAt = a.now()
+		a.retryAfter = time.Time{}
+	} else {
+		a.retryAfter = a.now().Add(30 * time.Second)
+	}
+	a.inflight = nil
+	close(done)
+}
+
+func (a *dstAdCache) fetch() ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.URL.User = nil
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("广告上游状态码异常: %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (256<<10)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > 256<<10 || !json.Valid(body) {
+		return nil, fmt.Errorf("广告上游内容无效")
+	}
+	return body, nil
+}
+
+func (h *DstApiHandler) serveCachedAd(c *gin.Context) bool {
+	if h.adCache == nil || c.Request.Method != http.MethodGet || c.Param("filepath") != "/ad/ad.json" {
+		return false
+	}
+	for key := range c.Request.Header {
+		key = strings.ToLower(key)
+		if key == "range" || strings.HasPrefix(key, "if-") {
+			return false
+		}
+	}
+	body, err := h.adCache.get(c.Request.Context())
+	if c.Request.Context().Err() != nil {
+		return true
+	}
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadGateway, gin.H{"error": "Failed to fetch resource"})
+		return true
+	}
+	c.Header("Access-Control-Allow-Origin", "*")
+	c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+	c.Header("Access-Control-Allow-Headers", "Origin, Content-Type")
+	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
+	return true
 }
 
 func (h *DstApiHandler) RegisterRoute(router *gin.RouterGroup) {
@@ -253,6 +385,9 @@ func (h *DstApiHandler) GetDstHomeDetailList2(ctx *gin.Context) {
 }
 
 func (h *DstApiHandler) GiteeProxy(c *gin.Context) {
+	if h.serveCachedAd(c) {
+		return
+	}
 	// 获取路径参数
 	filePath := c.Param("filepath")
 

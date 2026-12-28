@@ -1,13 +1,12 @@
 package archive
 
 import (
+	"context"
 	"dst-admin-go/internal/config"
 	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/service/dstConfig"
 	"errors"
-	"io"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -27,6 +26,7 @@ type PathResolver struct {
 	replacement atomic.Uint64
 	homePath    string
 	dstConfig   dstConfig.Config
+	versions    versionCache
 }
 
 // Called under ArchiveMu. An unsuccessful attempt that leaves the original
@@ -249,25 +249,15 @@ func (r *PathResolver) GetLocalDstVersion(clusterName string) (int64, error) {
 }
 
 func (r *PathResolver) GetLastDstVersion() (int64, error) {
-	url := config.Cfg.DstVersionUrl
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		log.Println(err)
-		return -1, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		log.Println(err)
-		return -1, err
-	}
-	s := string(body)
-	veriosn, err := strconv.Atoi(s)
-	if err != nil {
-		veriosn = 0
-	}
-	return int64(veriosn), nil
+	return r.GetLastDstVersionContext(context.Background())
+}
+
+func (r *PathResolver) GetLastDstVersionContext(ctx context.Context) (int64, error) {
+	return fetchDstVersion(ctx, nil, config.Cfg.DstVersionUrl)
+}
+
+func (r *PathResolver) CachedLastDstVersion() int64 {
+	return r.versions.get(config.Cfg.DstVersionUrl)
 }
 
 func (r *PathResolver) dstVersion(versionTextPath string) (int64, error) {

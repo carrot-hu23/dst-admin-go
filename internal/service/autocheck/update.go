@@ -59,7 +59,7 @@ func (s *Service) revision(ctx context.Context, row model.AutoCheck, modWanted s
 	if err != nil || local <= 0 {
 		return "", err
 	}
-	latest, err := s.paths.GetLastDstVersion()
+	latest, err := s.paths.GetLastDstVersionContext(ctx)
 	if err != nil || latest <= local {
 		return "", err
 	}
@@ -114,6 +114,9 @@ func (s *Service) checkRevision(ctx context.Context, row model.AutoCheck, cfg ds
 	}
 	revision, err := s.revision(ctx, row, state.modWanted)
 	if err != nil {
+		if row.CheckType == gameUpdate {
+			state.pending = ""
+		}
 		return err
 	}
 	if revision == "" {
