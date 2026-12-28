@@ -108,7 +108,7 @@ docker run -d \
 
 | 容器内路径 | 用途 | 是否推荐挂载 |
 |-----------|------|-------------|
-| `/app/data` | 面板设置（`dst_config`）、游戏存档（`DoNotStarveTogether/`）、备份（`backup/`）、MOD 缓存（`mod/`）、管理员账号（`password.txt`）、SQLite 数据库、首次登录标记 —— 唯一真正需要挂载的目录 | ✅ 必须 |
+| `/app/data` | 面板设置（`dst_config`）、游戏存档（`DoNotStarveTogether/`）、备份（`backup/`）、MOD 缓存（`mod/`）、Steam 客户端状态（`Steam/`）、管理员账号（`password.txt`）、SQLite 数据库、首次登录标记 —— 唯一真正需要挂载的目录 | ✅ 必须 |
 | `/app/steamcmd` | SteamCMD 安装目录 | 可选；不挂载的话容器每次都是全新安装（几十 MB，很快） |
 | `/app/dst-dedicated-server` | 饥荒服务器文件 | 可选；不挂载的话容器每次都是全新安装（app 343050 完整安装约 4.5GB，看网络情况可能需要几分钟） |
 | `/app/dst-admin-go.log` | 应用日志文件 | 可选 |
@@ -119,6 +119,7 @@ docker run -d \
 - `/app/data/dst_config`：镜像里已经内置了默认值（steamcmd、force_install_dir、cluster、backup、mod_download_path、persistent_storage_root）；如果 `/app/data` 是一个全新的空目录，容器启动时会自动从镜像内置的默认值播种这个文件，不需要手动创建。
 - `persistent_storage_root` 直接指向 `/app/data` 本身（不是某个子目录），饥荒本体会在这之下自己创建 `DoNotStarveTogether/` 目录（这是 `-conf_dir` 参数的默认值），存档最终落在 `/app/data/DoNotStarveTogether/<cluster>/`；这样存档、面板设置等文件都是 `/app/data` 下的平级目录，不用再多一层自定义的中间目录。
 - `backup`/`mod_download_path` 的默认值也改成了 `/app/data/backup`、`/app/data/mod`；如果你想让备份或 MOD 缓存单独存放，仍然可以在面板 Settings 里把这两个字段改成任意路径，再单独挂载一个 volume 到那个路径。
+- 容器启动时会把 `/root/Steam` 软链接到 `/app/data/Steam`，让 SteamCMD 的 `depotcache`/`appinfo` 等缓存随 `/app/data` 一起持久化，避免容器重建后更新游戏时出现 Steam 拒绝旧清单（`Access Denied`）的问题。
 - 官方发布的镜像**不会**内置 steamcmd/游戏本体本身（app 343050 完整安装约 4.5GB，内置会让镜像体积膨胀约 20 倍）；如果你想要一个开箱即用、完全不需要联网下载的镜像，可以用 `docker build --build-arg BAKE_GAME_SERVER=true ...` 自行构建。
 - `/app/data/password.txt`：初始管理员账号信息（`admin` / `123456`），同样会在 `/app/data` 为空时自动创建；建议登录后立刻在面板里修改密码。
 - 旧版本中单独挂载 `/root/.klei/DoNotStarveTogether`、`/app/backup`、`/app/mod`、`/app/password.txt`、`/app/first` 的方式仍然可以工作（未设置 `persistent_storage_root` 时会退回旧的默认路径），但不再推荐——迁移到 `/app/data` 之后挂载点更少、也更不容易出现"改了面板设置但重启后又变回默认值"的问题。

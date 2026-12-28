@@ -689,7 +689,7 @@ func (s *ModService) getModInfoConfig(clusterName, lang, modId string) map[strin
 		// 调用 SteamCMD 命令下载 mod
 		steamcmd := config.Steamcmd
 		if runtime.GOOS == "windows" {
-			cmd := "cd /d " + steamcmd + " && Start steamcmd.exe +login anonymous +force_install_dir " + modDownloadPath + " +workshop_download_item 322330 " + modId + " +quit"
+			cmd := "cd /d " + steamcmd + " && Start steamcmd.exe +force_install_dir " + modDownloadPath + " +login anonymous +workshop_download_item 322330 " + modId + " +quit"
 			log.Println("正在下载模组 command:", cmd)
 			_, err := shellUtils.ExecuteCommandInWin(cmd)
 			if err != nil {
@@ -699,9 +699,9 @@ func (s *ModService) getModInfoConfig(clusterName, lang, modId string) map[strin
 		} else {
 			var cmd *exec.Cmd
 			if fileUtils.Exists(filepath.Join(steamcmd, "steamcmd")) {
-				cmd = exec.Command(filepath.Join(steamcmd, "steamcmd"), "+login anonymous", "+force_install_dir", modDownloadPath, "+workshop_download_item 322330 "+modId, "+quit")
+				cmd = exec.Command(filepath.Join(steamcmd, "steamcmd"), "+force_install_dir", modDownloadPath, "+login", "anonymous", "+workshop_download_item 322330 "+modId, "+quit")
 			} else {
-				cmd = exec.Command(filepath.Join(steamcmd, "steamcmd.sh"), "+login anonymous", "+force_install_dir", modDownloadPath, "+workshop_download_item 322330 "+modId, "+quit")
+				cmd = exec.Command(filepath.Join(steamcmd, "steamcmd.sh"), "+force_install_dir", modDownloadPath, "+login", "anonymous", "+workshop_download_item 322330 "+modId, "+quit")
 			}
 
 			log.Println("正在下载模组 command:", cmd)
